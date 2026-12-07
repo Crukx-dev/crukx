@@ -101,7 +101,7 @@ when not to, and the rules above.
 | `packages/sdk` | `@crukx/sdk` |
 | `packages/cli` | `crukx` CLI (`init`, `inspect`) |
 | `skills/crukx` | Agent skill |
-| `docs/` | Contract, audit notes |
+| `docs/` | Contract |
 
 ```bash
 pnpm install && pnpm lint && pnpm typecheck && pnpm test
