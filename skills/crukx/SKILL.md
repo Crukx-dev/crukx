@@ -1,0 +1,1 @@
+../../packages/cli/skill/SKILL.md

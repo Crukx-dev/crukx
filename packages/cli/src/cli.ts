@@ -1,0 +1,138 @@
+#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SKILL = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "skill",
+  "SKILL.md",
+);
+const HELP = `crukx — durable AI workflows
+
+Usage:
+  crukx init [--no-install]          set up @crukx/sdk in the current project
+  crukx inspect <workflow> <runId> [--version v] [--db path]
+                                     show a run's steps and status
+  crukx help`;
+
+async function main(argv: string[], cwd = process.cwd()): Promise<number> {
+  const [cmd, ...rest] = argv;
+  if (cmd === "init") return init(cwd, !rest.includes("--no-install"));
+  if (cmd === "inspect") return inspect(rest, cwd);
+  console.log(HELP);
+  return cmd === undefined || cmd === "help" || cmd === "--help" ? 0 : 1;
+}
+
+function init(cwd: string, install: boolean): number {
+  const pkgPath = join(cwd, "package.json");
+  if (!existsSync(pkgPath)) {
+    console.error(
+      "No package.json here. Run `npm init -y` first, or cd into your project.",
+    );
+    return 1;
+  }
+  const [major = 0, minor = 0] = process.versions.node.split(".").map(Number);
+  if (major < 22 || (major === 22 && minor < 13)) {
+    console.warn(
+      `! Node ${process.versions.node}: @crukx/sdk needs Node >= 22.13 (node:sqlite).`,
+    );
+  }
+
+  if (install) {
+    const pm = existsSync(join(cwd, "pnpm-lock.yaml"))
+      ? "pnpm"
+      : existsSync(join(cwd, "yarn.lock"))
+        ? "yarn"
+        : existsSync(join(cwd, "bun.lockb")) ||
+            existsSync(join(cwd, "bun.lock"))
+          ? "bun"
+          : "npm";
+    const args =
+      pm === "npm" ? ["install", "@crukx/sdk"] : ["add", "@crukx/sdk"];
+    console.log(`→ ${pm} ${args.join(" ")}`);
+    execFileSync(pm, args, { cwd, stdio: "inherit" });
+  }
+
+  const ignore = join(cwd, ".gitignore");
+  const lines = existsSync(ignore) ? readFileSync(ignore, "utf8") : "";
+  if (!lines.split(/\r?\n/).includes(".crukx/")) {
+    writeFileSync(
+      ignore,
+      `${lines}${lines && !lines.endsWith("\n") ? "\n" : ""}.crukx/\n`,
+    );
+    console.log("✓ added .crukx/ to .gitignore (local workflow state)");
+  }
+
+  for (const dir of [".claude/skills/crukx", ".agents/skills/crukx"]) {
+    const target = join(cwd, dir, "SKILL.md");
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, readFileSync(SKILL));
+    console.log(`✓ wrote ${dir}/SKILL.md (agent skill)`);
+  }
+
+  console.log(`
+Next:
+  import { Crukx } from "@crukx/sdk";
+  const crukx = new Crukx();
+  await crukx.workflow("my-workflow", { runId: "run-1" }, async (ctx) => {
+    const a = await ctx.step("first", { input: { prompt } }, async () => callModel(prompt));
+    return ctx.step("second", { input: { a } }, async () => callModel(a));
+  });
+
+Docs: https://github.com/Crukx-dev/crukx#readme`);
+  return 0;
+}
+
+async function inspect(args: string[], cwd: string): Promise<number> {
+  const flag = (name: string) => {
+    const i = args.indexOf(name);
+    return i === -1 ? undefined : args.splice(i, 2)[1];
+  };
+  const version = flag("--version") ?? "0";
+  const dbPath =
+    flag("--db") ?? process.env.CRUKX_DB ?? join(cwd, ".crukx", "state.db");
+  const [workflow, runId] = args;
+  if (!workflow || !runId) {
+    console.error(
+      "usage: crukx inspect <workflow> <runId> [--version v] [--db path]",
+    );
+    return 1;
+  }
+  if (dbPath !== ":memory:" && !existsSync(dbPath)) {
+    console.error(`No state at ${dbPath}`);
+    return 1;
+  }
+  const { Crukx } = await import("@crukx/sdk");
+  const crukx = new Crukx({ dbPath });
+  try {
+    const report = await crukx.getRun(workflow, runId, version);
+    if (!report) {
+      console.error(`No run ${workflow}/${runId} (version ${version})`);
+      return 1;
+    }
+    const { run, steps } = report;
+    console.log(
+      `${run.workflow} / ${run.runId}  v${run.version}  ${run.status}${run.error ? `  (${run.error})` : ""}`,
+    );
+    for (const s of steps) {
+      const ms = s.durationMs === null ? "" : `${s.durationMs}ms`;
+      const tokens =
+        s.usage && (s.usage.inputTokens || s.usage.outputTokens)
+          ? ` ${s.usage.inputTokens ?? 0}+${s.usage.outputTokens ?? 0} tok`
+          : "";
+      const cost = s.usage?.costUsd === undefined ? "" : ` $${s.usage.costUsd}`;
+      console.log(
+        `  ${s.status.padEnd(9)} ${s.name}  attempts=${s.attempts} ${ms}${tokens}${cost}${s.error ? `  ${s.error}` : ""}`,
+      );
+    }
+    return 0;
+  } finally {
+    crukx.close();
+  }
+}
+
+// Bin entry: always runs (invoked via node_modules/.bin symlinks, so no main-module check).
+process.exitCode = await main(process.argv.slice(2));

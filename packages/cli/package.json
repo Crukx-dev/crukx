@@ -1,0 +1,16 @@
+{
+  "name": "crukx",
+  "version": "0.1.0-preview.0",
+  "description": "CLI for Crukx durable AI workflows: crukx init, crukx inspect.",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "bin": { "crukx": "dist/cli.js" },
+  "files": ["dist", "skill"],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "test": "pnpm build && vitest run"
+  },
+  "dependencies": { "@crukx/sdk": "workspace:^" }
+}

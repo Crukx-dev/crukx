@@ -24,6 +24,12 @@ importers:
         specifier: ^3.2.0
         version: 3.2.7(@types/node@24.19.4)
 
+  packages/cli:
+    dependencies:
+      '@crukx/sdk':
+        specifier: workspace:^
+        version: link:../sdk
+
   packages/sdk: {}
 
 packages:

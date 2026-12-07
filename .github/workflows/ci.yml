@@ -24,9 +24,20 @@ jobs:
       - run: pnpm test
       - run: pnpm audit --prod --audit-level high
       - run: pnpm build
-      - name: Clean-install smoke test
+      - name: Clean-install smoke test (packed tarballs, empty project)
         run: |
-          cd packages/sdk && pnpm pack --pack-destination /tmp/pkg
+          (cd packages/sdk && pnpm pack --pack-destination /tmp/pkg)
+          (cd packages/cli && pnpm pack --pack-destination /tmp/pkg)
           mkdir /tmp/smoke && cd /tmp/smoke && npm init -y >/dev/null
-          npm install /tmp/pkg/*.tgz
-          node --input-type=module -e "import { Crukx } from '@crukx/sdk'; const c = new Crukx({ dbPath: ':memory:' }); const r = await c.workflow('smoke', { runId: 'r1' }, (ctx) => ctx.step('s', {}, async () => 42)); if (r !== 42) process.exit(1); console.log('smoke ok')"
+          npm install /tmp/pkg/crukx-sdk-*.tgz /tmp/pkg/crukx-0*.tgz
+          npx crukx init --no-install
+          test -f .claude/skills/crukx/SKILL.md
+          cat > smoke.mjs <<'JS'
+          import { Crukx } from "@crukx/sdk";
+          const c = new Crukx();
+          const r = await c.workflow("smoke", { runId: "r1" }, (ctx) => ctx.step("s", {}, async () => 42));
+          if (r !== 42) process.exit(1);
+          JS
+          node smoke.mjs
+          npx crukx inspect smoke r1 | tee out.txt
+          grep -q "completed s" out.txt

@@ -1,0 +1,93 @@
+---
+name: crukx
+description: Make multi-step AI workflows resumable so completed LLM/agent steps are reused instead of recomputed after a crash, failure, timeout or rerun. Use when building TypeScript/Node apps with chains of expensive model calls, agents, or pipelines where losing finished work costs money or time. Not for single model calls, pure functions, or browser-only code.
+---
+
+# Crukx — don't lose completed AI work
+
+`@crukx/sdk` records each completed step of a workflow. Rerunning the workflow with the same
+`runId` returns stored results for completed steps and executes only what is missing, failed
+or changed.
+
+## When to use
+
+- Two or more expensive steps (LLM calls, agent runs, embeddings, tool chains) in sequence.
+- A later step can fail (timeouts, rate limits, deploys, crashes) and redoing earlier steps wastes money.
+- You want branches ("alternative ending") that reuse a shared prefix of work.
+
+## When NOT to use
+
+- A single model call, or cheap/deterministic code: plain code is simpler.
+- Browser/edge runtimes: needs Node >= 22.13 (`node:sqlite`).
+- Exactly-once delivery of external effects: Crukx does not provide it (see side effects below).
+
+## Install
+
+```bash
+npx crukx init          # installs @crukx/sdk, ignores .crukx/, adds this skill
+# or
+npm install @crukx/sdk
+```
+
+## API
+
+```ts
+import { Crukx } from "@crukx/sdk";
+
+const crukx = new Crukx();          // state in ./.crukx/state.db (override: dbPath or CRUKX_DB)
+
+const summary = await crukx.workflow(
+  "research-agent",
+  { runId: `research-${topicId}` },  // same runId = resume
+  async (ctx) => {
+    const notes = await ctx.step(
+      "research",
+      { input: { topic, model: "gpt-x", temperature: 0 } },  // everything the result depends on
+      async (s) => {
+        const r = await generateText({ model, prompt });
+        s.reportUsage({ inputTokens: r.usage.inputTokens, outputTokens: r.usage.outputTokens });
+        return r.text;
+      },
+    );
+    return ctx.step("summarize", { input: { notes } }, async () => summarize(notes));
+  },
+);
+```
+
+## Rules that matter
+
+1. **runId is the identity.** Same runId resumes; a new runId starts fresh. Derive it from your
+   domain (request id, document id), not `Date.now()` — otherwise nothing is ever resumed.
+2. **`input` must contain everything that affects the result** (prompt, model, parameters,
+   upstream outputs). Changed input → step re-executes. Omit `input` only if the step's result
+   never changes for this run.
+3. **Step names are unique per execution.** In loops use `ctx.step(\`chapter-${i}\`, ...)`.
+4. **Return plain JSON** (objects, arrays, strings, finite numbers, booleans, null). Dates, Maps,
+   class instances throw `NonSerializableError`. Convert first (`date.toISOString()`).
+5. **Version code changes**: `{ version: "2" }` on a step, or `{ runId, version: "2" }` on the
+   workflow, so old results are not reused for new logic.
+6. **Side effects must be declared** (email, payments, writes to other systems):
+   - `sideEffect: "reuse-result"` — done once; reruns return the recorded result.
+   - `sideEffect: "execute-again"` — runs every time.
+   - If a `reuse-result` step was interrupted mid-flight, Crukx throws
+     `SideEffectUncertainError` instead of guessing. Pass `s.idempotencyKey` to APIs that
+     support idempotency keys (Stripe, many email APIs).
+7. **One execution per run at a time** — a concurrent call with the same runId throws
+   `RunInProgressError`.
+8. **Branch** from existing work: `{ runId: "alt", forkFrom: "main" }` reuses matching
+   completed steps of run `main`.
+
+## Inspect
+
+```bash
+npx crukx inspect research-agent research-001
+```
+
+or `await crukx.getRun("research-agent", "research-001")` → run status, steps, events.
+`new Crukx({ onEvent })` receives `step.executed` / `step.reused` (with `avoided` duration and
+usage) / `step.failed` events.
+
+## Serverless / multiple machines
+
+Local SQLite state lives on one machine. On Vercel/serverless the filesystem is ephemeral: use a
+persistent store (Postgres adapter, coming in the preview) — do not rely on `.crukx/` there.
