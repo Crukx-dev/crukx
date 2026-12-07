@@ -8,6 +8,7 @@ import {
   type CrukxEvent,
   DuplicateStepError,
   IntegrityError,
+  LeaseLostError,
   InvalidArgumentError,
   NonSerializableError,
   RunInProgressError,
@@ -335,6 +336,30 @@ describe("tenant isolation", () => {
 });
 
 describe("concurrency", () => {
+  it("an execution that lost its lease cannot record a result (fencing)", async () => {
+    const dbPath = tmpDb();
+    const c = new Crukx({ dbPath });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const stale = c.workflow("wf", { runId: "r" }, (ctx) =>
+      ctx.step("s", {}, () => gate.then(() => "stale")),
+    );
+    await vi.waitFor(async () =>
+      expect((await c.getRun("wf", "r"))?.steps.length).toBe(1),
+    );
+    // Another owner takes over the lease (e.g. ours expired during a GC pause).
+    const db = new DatabaseSync(dbPath);
+    db.exec("UPDATE runs SET lease_owner = 'otherhost:1:new'");
+    db.close();
+    release();
+    await expect(stale).rejects.toThrow(LeaseLostError);
+    const rep = await c.getRun("wf", "r");
+    expect(rep?.steps[0]).toMatchObject({ status: "running", output: null });
+    expect(rep?.run.leaseOwner).toBe("otherhost:1:new");
+  });
+
   it("a second concurrent execution of the same run is refused", async () => {
     const c = new Crukx({ dbPath: ":memory:" });
     let release!: () => void;
