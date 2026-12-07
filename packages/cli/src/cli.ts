@@ -14,7 +14,7 @@ const HELP = `crukx — durable AI workflows
 
 Usage:
   crukx init [--no-install]          set up @crukx/sdk in the current project
-  crukx inspect <workflow> <runId> [--version v] [--db path]
+  crukx inspect <workflow> <runId> [--version v] [--tenant t] [--db path]
                                      show a run's steps and status
   crukx help`;
 
@@ -53,7 +53,19 @@ function init(cwd: string, install: boolean): number {
     const args =
       pm === "npm" ? ["install", "@crukx/sdk"] : ["add", "@crukx/sdk"];
     console.log(`→ ${pm} ${args.join(" ")}`);
-    execFileSync(pm, args, { cwd, stdio: "inherit" });
+    try {
+      // Windows ships package managers as .cmd shims, which need a shell.
+      execFileSync(pm, args, {
+        cwd,
+        stdio: "inherit",
+        shell: process.platform === "win32",
+      });
+    } catch (e) {
+      console.error(
+        `✗ ${pm} ${args.join(" ")} failed: ${(e as Error).message}\n  Install @crukx/sdk manually, then run \`crukx init --no-install\`.`,
+      );
+      return 1;
+    }
   }
 
   const ignore = join(cwd, ".gitignore");
@@ -92,12 +104,13 @@ async function inspect(args: string[], cwd: string): Promise<number> {
     return i === -1 ? undefined : args.splice(i, 2)[1];
   };
   const version = flag("--version") ?? "0";
+  const tenant = flag("--tenant") ?? process.env.CRUKX_TENANT ?? "default";
   const dbPath =
     flag("--db") ?? process.env.CRUKX_DB ?? join(cwd, ".crukx", "state.db");
   const [workflow, runId] = args;
   if (!workflow || !runId) {
     console.error(
-      "usage: crukx inspect <workflow> <runId> [--version v] [--db path]",
+      "usage: crukx inspect <workflow> <runId> [--version v] [--tenant t] [--db path]",
     );
     return 1;
   }
@@ -105,12 +118,24 @@ async function inspect(args: string[], cwd: string): Promise<number> {
     console.error(`No state at ${dbPath}`);
     return 1;
   }
-  const { Crukx } = await import("@crukx/sdk");
-  const crukx = new Crukx({ dbPath });
+  const { Crukx, SqliteStore } = await import("@crukx/sdk");
+  let crukx: InstanceType<typeof Crukx>;
+  try {
+    // Read-only: inspecting never creates tables, migrates or locks the file.
+    crukx = new Crukx({
+      store: new SqliteStore(dbPath, { readOnly: true }),
+      tenant,
+    });
+  } catch (e) {
+    console.error(`Cannot read ${dbPath}: ${(e as Error).message}`);
+    return 1;
+  }
   try {
     const report = await crukx.getRun(workflow, runId, version);
     if (!report) {
-      console.error(`No run ${workflow}/${runId} (version ${version})`);
+      console.error(
+        `No run ${workflow}/${runId} (version ${version}, tenant ${tenant})`,
+      );
       return 1;
     }
     const { run, steps } = report;

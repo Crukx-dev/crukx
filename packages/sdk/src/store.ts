@@ -62,6 +62,7 @@ export type CrukxEvent = RunKey & {
     | {
         type: "step.failed";
         step: string;
+        usage: Usage | null;
         attempt: number;
         durationMs: number;
         error: string;
@@ -118,6 +119,7 @@ export interface Store {
     name: string,
     error: string,
     durationMs: number,
+    usage: Usage | null,
   ): Promise<void>;
   /** Copy a completed step from another run (forkFrom). */
   copyStep(key: RunKey, owner: string, step: StepRecord): Promise<void>;
@@ -167,7 +169,23 @@ type Row = Record<string, string | number | null>;
 export class SqliteStore implements Store {
   readonly #db: DatabaseSync;
 
-  constructor(path: string) {
+  /** `readOnly` opens an existing state db without creating, migrating or locking it. */
+  constructor(path: string, options: { readOnly?: boolean } = {}) {
+    if (options.readOnly) {
+      this.#db = new DatabaseSync(path, { readOnly: true });
+      const { user_version } = this.#db
+        .prepare("PRAGMA user_version")
+        .get() as {
+        user_version: number;
+      };
+      if (user_version !== SCHEMA_VERSION) {
+        this.#db.close();
+        throw new Error(
+          `${path} is not a Crukx state db for this SDK (schema v${user_version}, expected v${SCHEMA_VERSION})`,
+        );
+      }
+      return;
+    }
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.#db = new DatabaseSync(path);
     this.#db.exec(
@@ -364,14 +382,22 @@ export class SqliteStore implements Store {
     name: string,
     error: string,
     durationMs: number,
+    usage: Usage | null,
   ) {
     this.#fenced(key, owner, () => {
       this.#db
         .prepare(
-          `UPDATE steps SET status = 'failed', error = ?, duration_ms = ?, finished_at = ?
+          `UPDATE steps SET status = 'failed', error = ?, duration_ms = ?, usage = ?, finished_at = ?
            WHERE ${KEY_WHERE} AND name = ? AND status = 'running'`,
         )
-        .run(error, durationMs, Date.now(), ...k(key), name);
+        .run(
+          error,
+          durationMs,
+          usage && JSON.stringify(usage),
+          Date.now(),
+          ...k(key),
+          name,
+        );
     });
   }
 

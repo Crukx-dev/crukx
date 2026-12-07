@@ -26,14 +26,17 @@ function encode(v: unknown, path: string, stack: Set<object>): string {
       stack.add(v);
       try {
         if (Array.isArray(v)) {
-          return `[${v.map((x, i) => {
-            if (x === undefined)
+          const items: string[] = [];
+          // Index loop, not map(): map() skips holes in sparse arrays.
+          for (let i = 0; i < v.length; i++) {
+            if (!(i in v) || v[i] === undefined)
               throw new NonSerializableError(
                 `${path}[${i}]`,
-                "undefined in array",
+                "undefined or empty slot in array",
               );
-            return encode(x, `${path}[${i}]`, stack);
-          })}]`;
+            items.push(encode(v[i], `${path}[${i}]`, stack));
+          }
+          return `[${items.join(",")}]`;
         }
         const proto = Object.getPrototypeOf(v);
         if (proto !== Object.prototype && proto !== null) {
