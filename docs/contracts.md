@@ -48,16 +48,17 @@ On a rerun of the same run key, for each `ctx.step`:
 5. Stored `running` (process died mid-step) → re-executed, **unless** the step declares a side effect with `reuse-result`, which throws `SideEffectUncertainError`: Crukx cannot know whether the effect happened.
 6. `sideEffect: "execute-again"` → always executed.
 7. `forkFrom` — a step missing from this run reuses the named run's completed step if the input hash matches. Side-effect steps are never forked.
+8. A `"reuse-result"` step whose fn returned but whose result is not plain JSON stays `running`: its effect happened, so a rerun raises `SideEffectUncertainError` rather than repeating it.
 
-A step's return value must be plain JSON (objects, arrays, strings, finite numbers, booleans, null; `undefined` object fields are dropped). Anything else (Date, Map, class instance, BigInt, NaN, cycles) → `NonSerializableError`, step marked failed. The first execution returns the same JSON round-tripped value a later reuse returns.
+A step's return value must be plain JSON (objects, arrays, strings, finite numbers, booleans, null; `undefined` object fields are dropped). Anything else (sparse arrays, Date, Map, class instance, BigInt, NaN, cycles) → `NonSerializableError`, step marked failed. The first execution returns the same JSON round-tripped value a later reuse returns.
 
 ## Guarantees and non-guarantees
 
 - Step completion is one SQLite transaction: status, output and output hash commit together or not at all.
-- One live execution per run key: a lease (`RunInProgressError` for a second caller). A lease from a dead process on the same host is taken over at once; otherwise it expires after 30 s without heartbeat.
+- One live execution per run key: a lease (`RunInProgressError` for a second caller). A lease from a dead process on the same machine and PID namespace (hostname + boot id + PID namespace) is taken over at once; otherwise it expires after 30 s without heartbeat.
 - Writes are fenced on the lease owner; a process that lost its lease cannot record results (`LeaseLostError`).
 - Failed or interrupted steps and runs are never recorded as completed.
-- **No exactly-once for external effects.** `s.idempotencyKey` (stable per run+step) is provided to pass to APIs that support idempotency keys.
+- **No exactly-once for external effects.** `s.idempotencyKey` (stable for the same run, step and input hash; changes when the input changes) is provided to pass to APIs that support idempotency keys.
 - Tenants never share keys.
 
 ## Storage adapter
@@ -67,3 +68,7 @@ A step's return value must be plain JSON (objects, arrays, strings, finite numbe
 ## Events
 
 `run.started`, `step.executed`, `step.reused`, `step.failed`, `run.completed`, `run.failed` — each with tenant, workflow, version, runId, timestamp; step events carry `durationMs` and `usage` (tokens, cost) where reported. `step.reused` carries the original execution's duration and usage as `avoided`.
+
+## Changelog
+
+- 2026-12-08 (Day 1 review): idempotency key now includes the input hash; failed steps record usage reported before failing (`step.failed.usage`); sparse arrays rejected; lease takeover requires matching boot id and PID namespace; `SqliteStore(path, { readOnly: true })` added; telemetry write failures are logged and never change a workflow's outcome.

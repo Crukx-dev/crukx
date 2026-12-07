@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync, readlinkSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import {
@@ -57,7 +58,7 @@ export interface StepOptions {
 export interface StepContext {
   /** 1 on the first execution of this step in this run, 2 on the next, ... */
   attempt: number;
-  /** Stable for this run + step: pass it to APIs that deduplicate by idempotency key. */
+  /** Stable for this run + step + input: pass it to APIs that deduplicate by idempotency key. */
   idempotencyKey: string;
   /** Report provider usage for this execution. Repeated calls are summed. */
   reportUsage(usage: Usage): void;
@@ -81,7 +82,16 @@ export interface RunReport {
 }
 
 const LEASE_TTL_MS = 30_000;
-const HOST = hostname();
+/**
+ * Identifies this machine *and* PID namespace, so a lease from a dead process can be taken
+ * over immediately only when we can actually see that process. Containers sharing a
+ * hostname differ in boot id or PID namespace.
+ */
+const MACHINE = [
+  hostname().replaceAll(":", "_"),
+  readOr("/proc/sys/kernel/random/boot_id"),
+  readOr("/proc/self/ns/pid", true).replace(/\D/g, ""),
+].join("/");
 
 export class Crukx {
   readonly #store: Store;
@@ -120,14 +130,8 @@ export class Crukx {
         ? undefined
         : { ...key, runId: options.forkFrom };
 
-    const owner = `${HOST}:${process.pid}:${randomUUID()}`;
+    const owner = `${MACHINE}:${process.pid}:${randomUUID()}`;
     await this.#store.acquireRun(key, owner, LEASE_TTL_MS, isOwnerDead);
-    const heartbeat = setInterval(() => {
-      this.#store.renewLease(key, owner, LEASE_TTL_MS).catch(() => {});
-    }, LEASE_TTL_MS / 3);
-    heartbeat.unref();
-
-    await this.#emit({ ...key, at: Date.now(), type: "run.started" });
     const seen = new Set<string>();
     const ctx: WorkflowContext = {
       workflow: key.workflow,
@@ -136,8 +140,15 @@ export class Crukx {
       step: (stepName, stepOptions, stepFn) =>
         this.#step(key, owner, forkKey, seen, stepName, stepOptions, stepFn),
     };
+    // Everything after acquiring the lease is inside try/finally, so the heartbeat
+    // can never outlive this call and keep a run locked.
+    const heartbeat = setInterval(() => {
+      this.#store.renewLease(key, owner, LEASE_TTL_MS).catch(() => {});
+    }, LEASE_TTL_MS / 3);
+    heartbeat.unref();
 
     try {
+      await this.#emit({ ...key, at: Date.now(), type: "run.started" });
       const result = await fn(ctx);
       await this.#store.finishRun(key, owner, "completed");
       await this.#emit({ ...key, at: Date.now(), type: "run.completed" });
@@ -197,9 +208,9 @@ export class Crukx {
         src.inputHash === inputHash &&
         src.sideEffect === null
       ) {
-        const value = this.#reuse<T>(key, src, forkKey.runId);
+        verify(src);
         await this.#store.copyStep(key, owner, src);
-        return value;
+        return this.#reuse<T>(key, src, forkKey.runId);
       }
     }
 
@@ -214,7 +225,14 @@ export class Crukx {
     const s: StepContext = {
       attempt,
       idempotencyKey: sha256(
-        canonicalize([key.tenant, key.workflow, key.version, key.runId, name]),
+        canonicalize([
+          key.tenant,
+          key.workflow,
+          key.version,
+          key.runId,
+          name,
+          inputHash,
+        ]),
       ).slice(0, 32),
       reportUsage(u) {
         usage = addUsage(usage, u);
@@ -222,12 +240,20 @@ export class Crukx {
     };
     const t0 = performance.now();
     let output: string;
+    let ran = false;
     try {
-      output = canonicalize({ value: await fn(s) });
+      const value = await fn(s);
+      ran = true;
+      output = canonicalize({ value });
     } catch (e) {
       const durationMs = Math.round(performance.now() - t0);
       const error = message(e);
-      await this.#store.failStep(key, owner, name, error, durationMs);
+      // The effect of a "reuse-result" step already happened if fn returned; its result just
+      // could not be stored. Leave the step "running" so a rerun raises
+      // SideEffectUncertainError instead of repeating the effect.
+      if (!(ran && sideEffect === "reuse-result")) {
+        await this.#store.failStep(key, owner, name, error, durationMs, usage);
+      }
       await this.#emit({
         ...key,
         at: Date.now(),
@@ -236,6 +262,7 @@ export class Crukx {
         attempt,
         durationMs,
         error,
+        usage,
       });
       throw e;
     }
@@ -262,13 +289,7 @@ export class Crukx {
   }
 
   async #reuse<T>(key: RunKey, rec: StepRecord, fromRunId: string): Promise<T> {
-    if (
-      rec.output === null ||
-      rec.outputHash === null ||
-      sha256(rec.output) !== rec.outputHash
-    ) {
-      throw new IntegrityError(rec.name);
-    }
+    const output = verify(rec);
     await this.#emit({
       ...key,
       at: Date.now(),
@@ -277,7 +298,7 @@ export class Crukx {
       fromRunId,
       avoided: { durationMs: rec.durationMs, usage: rec.usage },
     });
-    return (JSON.parse(rec.output) as { value: T }).value;
+    return (JSON.parse(output) as { value: T }).value;
   }
 
   /** Current state of a run: status, every step, and its event history. */
@@ -300,15 +321,31 @@ export class Crukx {
     this.#store.close();
   }
 
+  /** Telemetry never changes a workflow's outcome: failures here are logged, not thrown. */
   async #emit(event: CrukxEvent) {
-    await this.#store.recordEvent(event);
-    if (!this.#onEvent) return;
     try {
-      this.#onEvent(event);
+      await this.#store.recordEvent(event);
+    } catch (e) {
+      console.error("[crukx] failed to record event:", event.type, e);
+    }
+    try {
+      this.#onEvent?.(event);
     } catch (e) {
       console.error("[crukx] onEvent handler threw:", e);
     }
   }
+}
+
+/** Returns the stored output after checking it against its hash. */
+function verify(rec: StepRecord): string {
+  if (
+    rec.output === null ||
+    rec.outputHash === null ||
+    sha256(rec.output) !== rec.outputHash
+  ) {
+    throw new IntegrityError(rec.name);
+  }
+  return rec.output;
 }
 
 function nonEmpty(what: string, v: unknown): asserts v is string {
@@ -334,16 +371,24 @@ function addUsage(a: Usage | null, b: Usage): Usage {
   };
 }
 
-/** A lease owner on this host whose process no longer exists can be taken over immediately. */
+/** A lease owner on this machine and PID namespace whose process no longer exists can be taken over immediately. */
 function isOwnerDead(owner: string): boolean {
-  const [host, pidStr] = owner.split(":");
+  const [machine, pidStr] = owner.split(":");
   const pid = Number(pidStr);
-  if (host !== HOST || !Number.isInteger(pid) || pid === process.pid)
+  if (machine !== MACHINE || !Number.isInteger(pid) || pid === process.pid)
     return false;
   try {
     process.kill(pid, 0);
     return false;
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+function readOr(path: string, link = false): string {
+  try {
+    return (link ? readlinkSync(path) : readFileSync(path, "utf8")).trim();
+  } catch {
+    return "";
   }
 }

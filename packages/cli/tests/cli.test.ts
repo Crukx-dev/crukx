@@ -68,6 +68,46 @@ describe("crukx inspect", () => {
     );
   });
 
+  it("--tenant selects the tenant; inspect never writes to the file", async () => {
+    const dir = project();
+    const dbPath = join(dir, ".crukx", "state.db");
+    const c = new Crukx({ dbPath, tenant: "acme" });
+    await c.workflow("wf", { runId: "r1" }, (ctx) =>
+      ctx.step("a", {}, async () => 1),
+    );
+    c.close();
+    const before = readFileSync(dbPath);
+    expect(crukx(dir, "inspect", "wf", "r1").err).toContain("tenant default");
+    const r = crukx(dir, "inspect", "wf", "r1", "--tenant", "acme");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("completed a");
+    expect(readFileSync(dbPath).equals(before)).toBe(true);
+  });
+
+  it("refuses a file that is not Crukx state, without touching it", () => {
+    const dir = project();
+    const other = join(dir, "app.txt");
+    writeFileSync(other, "not a database");
+    const r = crukx(dir, "inspect", "wf", "r1", "--db", other);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain(`Cannot read ${other}`);
+    expect(r.err).not.toContain("    at ");
+    expect(readFileSync(other, "utf8")).toBe("not a database");
+  });
+
+  it("init reports a failed install cleanly", () => {
+    const dir = project();
+    writeFileSync(join(dir, "pnpm-lock.yaml"), "");
+    const r = spawnSync(process.execPath, [bin, "init"], {
+      cwd: dir,
+      encoding: "utf8",
+      env: { PATH: "/nonexistent" },
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("pnpm add @crukx/sdk failed");
+    expect(r.stderr).not.toContain("    at ");
+  });
+
   it("reports missing state and missing runs", () => {
     const dir = project();
     expect(crukx(dir, "inspect", "wf", "r1").err).toContain("No state at");

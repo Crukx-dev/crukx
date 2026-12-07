@@ -13,6 +13,7 @@ import {
   NonSerializableError,
   RunInProgressError,
   SideEffectUncertainError,
+  SqliteStore,
   canonicalize,
 } from "../src/index.js";
 
@@ -41,11 +42,17 @@ describe("canonicalize", () => {
     [Number.NaN, "not finite"],
     [10n, "bigint"],
     [() => 1, "function"],
-    [[undefined], "undefined in array"],
+    [[undefined], "undefined or empty slot"],
   ])("rejects %s", (v, msg) => {
     expect(() => canonicalize(v)).toThrow(NonSerializableError);
     expect(() => canonicalize(v)).toThrow(msg);
   });
+  it("rejects sparse arrays instead of storing unparseable JSON", () => {
+    const a: string[] = [];
+    a[2] = "x";
+    expect(() => canonicalize(a)).toThrow("$[0]: undefined or empty slot");
+  });
+
   it("rejects cycles but allows shared references", () => {
     const shared = { x: 1 };
     expect(canonicalize({ a: shared, b: shared })).toBe(
@@ -259,6 +266,39 @@ describe("side effects", () => {
     expect(calls).toEqual(["charge"]);
   });
 
+  it("reuse-result step whose result cannot be stored is never repeated", async () => {
+    const c = new Crukx({ dbPath: ":memory:" });
+    let charges = 0;
+    const wf = (created: () => unknown) =>
+      c.workflow("wf", { runId: "r" }, (ctx) =>
+        ctx.step("charge", { sideEffect: "reuse-result" }, async () => {
+          charges++;
+          return { id: "ch_1", created: created() };
+        }),
+      );
+    await expect(wf(() => new Date())).rejects.toThrow(NonSerializableError);
+    await expect(wf(() => "2026-12-08")).rejects.toThrow(
+      SideEffectUncertainError,
+    );
+    expect(charges).toBe(1);
+  });
+
+  it("idempotencyKey changes when the step input changes", async () => {
+    const c = new Crukx({ dbPath: ":memory:" });
+    const keys: string[] = [];
+    const wf = (amount: number) =>
+      c.workflow("wf", { runId: "r" }, (ctx) =>
+        ctx.step("charge", { input: { amount } }, async (s) => {
+          keys.push(s.idempotencyKey);
+          return amount;
+        }),
+      );
+    await wf(100);
+    await wf(200);
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).not.toBe(keys[1]);
+  });
+
   it("idempotencyKey is stable per run+step and differs across runs", async () => {
     const c = new Crukx({ dbPath: ":memory:" });
     const keys: string[] = [];
@@ -420,6 +460,30 @@ describe("concurrency", () => {
 });
 
 describe("fork", () => {
+  it("never copies a corrupted source step into the new run", async () => {
+    const dbPath = tmpDb();
+    const c = new Crukx({ dbPath });
+    const { calls, fn } = counter();
+    await c.workflow("wf", { runId: "main" }, (ctx) =>
+      ctx.step("a", {}, fn("a", 1)),
+    );
+    const db = new DatabaseSync(dbPath);
+    db.exec(`UPDATE steps SET output = '{"value":2}'`);
+    db.close();
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    await expect(
+      c.workflow("wf", { runId: "alt", forkFrom: "main" }, (ctx) =>
+        ctx.step("a", {}, fn("a", 1)),
+      ),
+    ).rejects.toThrow(IntegrityError);
+    await new Promise((r) => setTimeout(r, 10));
+    process.off("unhandledRejection", unhandled);
+    expect(unhandled).not.toHaveBeenCalled();
+    expect((await c.getRun("wf", "alt"))?.steps).toEqual([]);
+    expect(calls).toEqual(["a"]);
+  });
+
   it("branches from completed work: matching steps reused, changed step executes", async () => {
     const c = new Crukx({ dbPath: ":memory:" });
     const { calls, fn } = counter();
@@ -471,6 +535,33 @@ describe("fork", () => {
 });
 
 describe("telemetry", () => {
+  it("a failing event write never fails a step whose result is stored", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const store = new SqliteStore(":memory:");
+    store.recordEvent = async () => {
+      throw new Error("disk full");
+    };
+    const c = new Crukx({ store });
+    expect(
+      await c.workflow("wf", { runId: "r" }, (ctx) =>
+        ctx.step("a", {}, async () => 1),
+      ),
+    ).toBe(1);
+    // The original step error is what the caller sees, not the telemetry error.
+    await expect(
+      c.workflow("wf", { runId: "r2" }, (ctx) =>
+        ctx.step("a", {}, async () => {
+          throw new Error("model timeout");
+        }),
+      ),
+    ).rejects.toThrow("model timeout");
+    const rep = await c.getRun("wf", "r");
+    expect(rep?.run.status).toBe("completed");
+    expect(rep?.run.leaseOwner).toBeNull();
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
   it("emits executed/reused events with real usage and avoided cost", async () => {
     const events: CrukxEvent[] = [];
     const c = new Crukx({ dbPath: ":memory:", onEvent: (e) => events.push(e) });
@@ -511,6 +602,27 @@ describe("telemetry", () => {
     expect(reused.avoided.usage).toEqual(executed.usage);
     expect(reused.avoided.durationMs).toBe(executed.durationMs);
     expect((await c.getRun("wf", "r"))?.events.length).toBe(6);
+  });
+
+  it("records usage reported before a step failed", async () => {
+    const events: CrukxEvent[] = [];
+    const c = new Crukx({ dbPath: ":memory:", onEvent: (e) => events.push(e) });
+    await expect(
+      c.workflow("wf", { runId: "r" }, (ctx) =>
+        ctx.step("llm", {}, async (s) => {
+          s.reportUsage({ inputTokens: 50000, costUsd: 1.2 });
+          throw new Error("bad JSON from model");
+        }),
+      ),
+    ).rejects.toThrow("bad JSON");
+    const failed = events.find((e) => e.type === "step.failed");
+    expect(failed).toMatchObject({
+      usage: { inputTokens: 50000, costUsd: 1.2 },
+    });
+    expect((await c.getRun("wf", "r"))?.steps[0]?.usage).toEqual({
+      inputTokens: 50000,
+      costUsd: 1.2,
+    });
   });
 
   it("a throwing onEvent handler does not fail the workflow", async () => {
