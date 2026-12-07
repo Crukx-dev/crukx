@@ -1,0 +1,69 @@
+# Crukx SDK contract — v0 (frozen 2026-12-08)
+
+Changes after the freeze need a written migration note here.
+
+## API
+
+```ts
+import { Crukx } from "@crukx/sdk";
+
+const crukx = new Crukx({
+  dbPath?: string,          // default: $CRUKX_DB or ./.crukx/state.db; ":memory:" allowed
+  tenant?: string,          // default: "default"; part of every key
+  onEvent?: (e: CrukxEvent) => void,
+});
+
+const result = await crukx.workflow(
+  "research-agent",
+  { runId: "research-001", version?: "1", forkFrom?: "research-000" },
+  async (ctx) => {
+    const research = await ctx.step(
+      "research",
+      { input: { topic: "World models" }, version?: "1", sideEffect?: "reuse-result" | "execute-again" },
+      async (s) => {           // s: { attempt, idempotencyKey, reportUsage(u) }
+        return researchAgent.run();
+      },
+    );
+    return ctx.step("summarize", { input: research }, async () => summarize(research));
+  },
+);
+```
+
+## Identity
+
+| Thing | Key |
+|---|---|
+| Run | `(tenant, workflow, version, runId)` — changing `version` gives a separate run, no reuse across versions |
+| Step | run key + step name. A step name may appear once per execution (`DuplicateStepError`) |
+| Step input hash | `sha256(canonicalJSON({ input, version }))` — sorted keys. Put model config in `input` |
+
+## Reuse rules
+
+On a rerun of the same run key, for each `ctx.step`:
+
+1. Stored step `completed`, same input hash, output hash verifies → **reused**: fn not called, stored output returned.
+2. Stored output fails its integrity hash → `IntegrityError` (never silently re-executed or returned).
+3. Input hash changed → re-executed; old result replaced.
+4. Stored `failed` or never started → executed.
+5. Stored `running` (process died mid-step) → re-executed, **unless** the step declares a side effect with `reuse-result`, which throws `SideEffectUncertainError`: Crukx cannot know whether the effect happened.
+6. `sideEffect: "execute-again"` → always executed.
+7. `forkFrom` — a step missing from this run reuses the named run's completed step if the input hash matches. Side-effect steps are never forked.
+
+A step's return value must be plain JSON (objects, arrays, strings, finite numbers, booleans, null; `undefined` object fields are dropped). Anything else (Date, Map, class instance, BigInt, NaN, cycles) → `NonSerializableError`, step marked failed. The first execution returns the same JSON round-tripped value a later reuse returns.
+
+## Guarantees and non-guarantees
+
+- Step completion is one SQLite transaction: status, output and output hash commit together or not at all.
+- One live execution per run key: a lease (`RunInProgressError` for a second caller). A lease from a dead process on the same host is taken over at once; otherwise it expires after 30 s without heartbeat.
+- Writes are fenced on the lease owner; a process that lost its lease cannot record results (`LeaseLostError`).
+- Failed or interrupted steps and runs are never recorded as completed.
+- **No exactly-once for external effects.** `s.idempotencyKey` (stable per run+step) is provided to pass to APIs that support idempotency keys.
+- Tenants never share keys.
+
+## Storage adapter
+
+`Store` interface in `packages/sdk/src/store.ts`. Implementations: `SqliteStore` (local, `node:sqlite`, Node >= 22.13). Postgres (hosted) planned for Day 2.
+
+## Events
+
+`run.started`, `step.executed`, `step.reused`, `step.failed`, `run.completed`, `run.failed` — each with tenant, workflow, version, runId, timestamp; step events carry `durationMs` and `usage` (tokens, cost) where reported. `step.reused` carries the original execution's duration and usage as `avoided`.
