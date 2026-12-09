@@ -74,6 +74,19 @@ returns, so behaviour does not change between fresh and resumed runs.
 
 Full contract: [`docs/contracts.md`](docs/contracts.md).
 
+## With the AI SDK
+
+```ts
+import { generateText } from "ai";
+import { generateTextStep } from "@crukx/sdk/ai";
+
+const { text } = await generateTextStep(ctx, "research", generateText, { model, prompt });
+```
+
+The model id and every option that affects the result become the step's input, and reported token
+usage is recorded. Returns `{ text, finishReason, usage }`. Calls with tools or structured `output`
+are refused before the model runs: wrap those in `ctx.step` with an explicit `input`.
+
 ## Serverless and multiple machines: Postgres
 
 Local state is a SQLite file. On Vercel or across machines, use Postgres (Neon, Supabase, RDS...).

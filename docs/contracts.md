@@ -73,5 +73,6 @@ A step's return value must be plain JSON (objects, arrays, strings, finite numbe
 
 ## Changelog
 
+- 2026-12-09: added `@crukx/sdk/ai` with `generateTextStep`. Its step input is the model's provider and id plus all options except callbacks, `headers`, `abortSignal`, `timeout`, `maxRetries` and telemetry settings. Additive; no migration needed.
 - 2026-12-09: added `PostgresStore` and the `PostgresClient` type. Additive; no migration needed.
 - 2026-12-08 (Day 1 review): idempotency key now includes the input hash; failed steps record usage reported before failing (`step.failed.usage`); sparse arrays rejected; lease takeover requires matching boot id and PID namespace; `SqliteStore(path, { readOnly: true })` added; telemetry write failures are logged and never change a workflow's outcome.

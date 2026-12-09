@@ -54,6 +54,15 @@ const summary = await crukx.workflow(
 );
 ```
 
+With the AI SDK, plain `generateText` calls need no manual input or usage:
+
+```ts
+import { generateTextStep } from "@crukx/sdk/ai";
+const { text } = await generateTextStep(ctx, "research", generateText, { model, prompt });
+```
+
+Calls with tools or structured `output` are refused; use `ctx.step` with an explicit `input`.
+
 ## Rules that matter
 
 1. **runId is the identity.** Same runId resumes; a new runId starts fresh. Derive it from your
