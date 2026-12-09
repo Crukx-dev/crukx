@@ -1,0 +1,12 @@
+# Crukx
+
+> Durable AI workflows for TypeScript (Node >= 22.13). Each completed step is recorded, so a crash, failure or rerun reuses finished LLM and agent work instead of paying for it again. Developer preview.
+
+Use it for two or more expensive steps in sequence. Do not use it for a single model call, cheap deterministic code, or browser and edge runtimes. It does not provide exactly-once external effects.
+
+## Docs
+
+- [Agent skill](https://raw.githubusercontent.com/Crukx-dev/crukx/main/packages/cli/skill/SKILL.md): when to use it, API, and the rules that matter. Start here to integrate Crukx.
+- [README](https://raw.githubusercontent.com/Crukx-dev/crukx/main/README.md): install, example, AI SDK, Postgres, guarantees
+- [Contract](https://raw.githubusercontent.com/Crukx-dev/crukx/main/docs/contracts.md): exact reuse, lease and side-effect behaviour
+- [Security](https://raw.githubusercontent.com/Crukx-dev/crukx/main/SECURITY.md): what is and is not protected

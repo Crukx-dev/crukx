@@ -1,11 +1,14 @@
 // Crash-recovery fixture. Runs as a real child process against the built SDK.
-// argv: <dbPath> <countsFile> <mode>   mode: "throw" | "kill" | "ok"
+// argv: <dbPath | postgres url> <countsFile> <mode>   mode: "throw" | "kill" | "ok"
 import { appendFileSync } from "node:fs";
-import { Crukx } from "../../dist/index.js";
+import { Crukx, PostgresStore } from "../../dist/index.js";
 
 const [dbPath, countsFile, mode] = process.argv.slice(2);
+const pool = /^postgres(ql)?:/.test(dbPath)
+  ? new (await import("pg")).default.Pool({ connectionString: dbPath })
+  : undefined;
 const crukx = new Crukx({
-  dbPath,
+  ...(pool ? { store: new PostgresStore(pool) } : { dbPath }),
   onEvent: (e) => {
     if (e.type === "run.started") console.log("Workflow started");
     if (e.type === "step.executed") console.log(`Step ${e.step}: completed`);
@@ -39,3 +42,4 @@ await crukx.workflow(
     });
   },
 );
+await pool?.end();

@@ -54,6 +54,15 @@ const summary = await crukx.workflow(
 );
 ```
 
+With the AI SDK, plain `generateText` calls need no manual input or usage:
+
+```ts
+import { generateTextStep } from "@crukx/sdk/ai";
+const { text } = await generateTextStep(ctx, "research", generateText, { model, prompt });
+```
+
+Calls with tools or structured `output` are refused; use `ctx.step` with an explicit `input`.
+
 ## Rules that matter
 
 1. **runId is the identity.** Same runId resumes; a new runId starts fresh. Derive it from your
@@ -89,5 +98,16 @@ usage) / `step.failed` events.
 
 ## Serverless / multiple machines
 
-Local SQLite state lives on one machine. On Vercel/serverless the filesystem is ephemeral: use a
-persistent store (Postgres adapter, coming in the preview) — do not rely on `.crukx/` there.
+Local SQLite state lives on one machine. On Vercel/serverless the filesystem is ephemeral: do not
+rely on `.crukx/` there. Use Postgres with the driver the project already has:
+
+```ts
+import { neon } from "@neondatabase/serverless"; // or: new pg.Pool({ connectionString })
+import { Crukx, PostgresStore } from "@crukx/sdk";
+
+const store = new PostgresStore(neon(process.env.DATABASE_URL!));
+await store.migrate(); // run once per deploy (a script), not on every request
+const crukx = new Crukx({ store });
+```
+
+After a crash the run is resumable when its lease expires (30 s); retry on `RunInProgressError`.

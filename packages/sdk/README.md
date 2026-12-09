@@ -66,13 +66,43 @@ returns, so behaviour does not change between fresh and resumed runs.
 - A step is recorded as completed atomically with its output and an integrity hash; tampered or
   corrupted results raise `IntegrityError`, never return silently.
 - One execution per run at a time (`RunInProgressError`); a crashed process's claim is taken over
-  at once on the same machine, or after 30 s elsewhere. A process that lost its claim cannot write.
+  at once on the same machine (SQLite), or after 30 s elsewhere and on Postgres. A process that lost its claim cannot write.
 - Failed or interrupted work is never reported as completed.
 - **Not exactly-once for external effects.** An interrupted `"reuse-result"` side effect raises
   `SideEffectUncertainError` instead of guessing; `s.idempotencyKey` is provided for APIs that
   deduplicate.
 
 Full contract: [`docs/contracts.md`](https://github.com/Crukx-dev/crukx/blob/main/docs/contracts.md).
+
+## With the AI SDK
+
+```ts
+import { generateText } from "ai";
+import { generateTextStep } from "@crukx/sdk/ai";
+
+const { text } = await generateTextStep(ctx, "research", generateText, { model, prompt });
+```
+
+The model id and every option that affects the result become the step's input, and reported token
+usage is recorded. Returns `{ text, finishReason, usage }`. Calls with tools or structured `output`
+are refused before the model runs: wrap those in `ctx.step` with an explicit `input`.
+
+## Serverless and multiple machines: Postgres
+
+Local state is a SQLite file. On Vercel or across machines, use Postgres (Neon, Supabase, RDS...).
+Bring your own driver; the SDK adds none:
+
+```ts
+import { neon } from "@neondatabase/serverless";
+import { Crukx, PostgresStore } from "@crukx/sdk";
+
+const store = new PostgresStore(neon(process.env.DATABASE_URL!)); // or a `pg` Pool
+await store.migrate(); // once per deploy; creates crukx_* tables if missing
+const crukx = new Crukx({ store });
+```
+
+An interrupted run can be resumed once its lease expires (30 s); until then a rerun throws
+`RunInProgressError`. `crukx inspect` reads local SQLite state only; use `crukx.getRun()` here.
 
 ## Observe
 
