@@ -1,0 +1,26 @@
+{
+  "name": "crukx-studio",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "next typegen && tsc --noEmit",
+    "test": "vitest run",
+    "db:setup": "node scripts/db-setup.mjs"
+  },
+  "dependencies": {
+    "@crukxdev/sdk": "workspace:^",
+    "@neondatabase/serverless": "^1.2.0",
+    "ai": "^7.1.4",
+    "next": "^16.5.0",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0"
+  }
+}
