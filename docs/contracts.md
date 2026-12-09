@@ -63,7 +63,9 @@ A step's return value must be plain JSON (objects, arrays, strings, finite numbe
 
 ## Storage adapter
 
-`Store` interface in `packages/sdk/src/store.ts`. Implementations: `SqliteStore` (local, `node:sqlite`, Node >= 22.13). Postgres (hosted) planned for Day 2.
+`Store` interface in `packages/sdk/src/store.ts`. Implementations: `SqliteStore` (local, `node:sqlite`, Node >= 22.13). `PostgresStore` (`packages/sdk/src/postgres.ts`; serverless and multi-machine; any driver with `query(text, params)`).
+
+`PostgresStore` specifics: `migrate()` creates `crukx_runs`, `crukx_steps`, `crukx_events` and `crukx_schema`; every write is one statement fenced on the lease; leases use the database clock; a lease is never taken over early because its owner looks dead, only when it expires; the caller owns the driver and `close()` does not end it.
 
 ## Events
 
@@ -71,4 +73,5 @@ A step's return value must be plain JSON (objects, arrays, strings, finite numbe
 
 ## Changelog
 
+- 2026-12-09: added `PostgresStore` and the `PostgresClient` type. Additive; no migration needed.
 - 2026-12-08 (Day 1 review): idempotency key now includes the input hash; failed steps record usage reported before failing (`step.failed.usage`); sparse arrays rejected; lease takeover requires matching boot id and PID namespace; `SqliteStore(path, { readOnly: true })` added; telemetry write failures are logged and never change a workflow's outcome.

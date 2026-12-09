@@ -52,7 +52,9 @@ describe("process crash recovery (Day 1 acceptance)", () => {
   it("process SIGKILLed mid-step: lease is taken over at once, step re-executes, others reused", async () => {
     const dir = mkdtempSync(join(tmpdir(), "crukx-"));
     const first = run(dir, "kill");
-    expect(first.signal).toBe("SIGKILL");
+    // Windows has no signals: a killed process reports exit code 1 instead.
+    if (process.platform === "win32") expect(first.status).toBe(1);
+    else expect(first.signal).toBe("SIGKILL");
     expect(first.stdout).toBe(
       ["Workflow started", "Step 1: completed", "Step 2: completed"].join("\n"),
     );

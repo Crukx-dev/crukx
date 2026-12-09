@@ -1,0 +1,294 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import pg from "pg";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  Crukx,
+  IntegrityError,
+  LeaseLostError,
+  type PostgresClient,
+  PostgresStore,
+  RunInProgressError,
+  SideEffectUncertainError,
+} from "../src/index.js";
+
+// In-process Postgres by default. Set CRUKX_TEST_POSTGRES to a *disposable* database to run
+// against a real server with real concurrent connections (CI does). Tables are truncated.
+const url = process.env.CRUKX_TEST_POSTGRES;
+const pool = url ? new pg.Pool({ connectionString: url, max: 10 }) : undefined;
+const lite = url ? undefined : new PGlite();
+const client = (pool ?? lite) as PostgresClient;
+const store = new PostgresStore(client);
+const crukx = new Crukx({ store });
+const sql = (text: string) => client.query(text);
+
+beforeAll(async () => {
+  await store.migrate();
+}, 60_000);
+beforeEach(async () => {
+  await sql("TRUNCATE crukx_runs, crukx_steps, crukx_events");
+});
+afterAll(async () => {
+  await pool?.end();
+  await lite?.close();
+});
+
+function gate() {
+  let release!: () => void;
+  const opened = new Promise<void>((r) => {
+    release = r;
+  });
+  return { opened, release };
+}
+const key = { tenant: "t", workflow: "wf", version: "0", runId: "r" };
+
+describe("PostgresStore", () => {
+  it("migrates idempotently and concurrently, and refuses a newer schema", async () => {
+    await Promise.all([store.migrate(), store.migrate(), store.migrate()]);
+    await sql("INSERT INTO crukx_schema VALUES (99)");
+    await expect(store.migrate()).rejects.toThrow(/newer than this SDK/);
+    await sql("DELETE FROM crukx_schema WHERE version = 99");
+  });
+
+  it("resumes: completed steps are reused, the failed one executes", async () => {
+    const calls: string[] = [];
+    const wf = () =>
+      crukx.workflow("wf", { runId: "r" }, async (ctx) => {
+        const a = await ctx.step("a", { input: { p: 1 } }, async (s) => {
+          calls.push("a");
+          s.reportUsage({ inputTokens: 7, costUsd: 0.5 });
+          return { text: 'quote " unicode ✓ nul \0 end', z: 1, a: [1.5] };
+        });
+        return ctx.step("b", { input: a }, async (s) => {
+          calls.push("b");
+          if (s.attempt === 1) throw new Error("time\0out");
+          return s.attempt;
+        });
+      });
+    await expect(wf()).rejects.toThrow("time");
+    const failed = await crukx.getRun("wf", "r");
+    expect(failed?.run).toMatchObject({ status: "failed", leaseOwner: null });
+    expect(failed?.steps[1]).toMatchObject({
+      status: "failed",
+      error: "Error: timeout",
+      output: null,
+    });
+
+    expect(await wf()).toBe(2);
+    expect(calls).toEqual(["a", "b", "b"]);
+    const done = await crukx.getRun("wf", "r");
+    expect(done?.run.status).toBe("completed");
+    expect(done?.run.createdAt).toBeTypeOf("number");
+    expect(done?.steps[0]).toMatchObject({
+      attempts: 1,
+      usage: { inputTokens: 7, costUsd: 0.5 },
+    });
+    expect(done?.steps[0]?.startedAt).toBeTypeOf("number");
+    expect(done?.events.map((e) => e.type)).toEqual([
+      "run.started",
+      "step.executed",
+      "step.failed",
+      "run.failed",
+      "run.started",
+      "step.reused",
+      "step.executed",
+      "run.completed",
+    ]);
+  });
+
+  it("refuses a second live execution", async () => {
+    const g = gate();
+    const started = gate();
+    const first = crukx.workflow("wf", { runId: "r" }, (ctx) =>
+      ctx.step("s", {}, async () => {
+        started.release();
+        await g.opened;
+        return 1;
+      }),
+    );
+    await started.opened;
+    await expect(
+      crukx.workflow("wf", { runId: "r" }, async () => 2),
+    ).rejects.toThrow(RunInProgressError);
+    g.release();
+    expect(await first).toBe(1);
+  });
+
+  it("exactly one of many simultaneous callers gets the lease", async () => {
+    const results = await Promise.allSettled(
+      Array.from({ length: 20 }, (_, i) =>
+        store.acquireRun(key, `owner-${i}`, 30_000),
+      ),
+    );
+    const won = results.filter((r) => r.status === "fulfilled");
+    expect(won).toHaveLength(1);
+    for (const r of results) {
+      if (r.status === "rejected")
+        expect(r.reason).toBeInstanceOf(RunInProgressError);
+    }
+  });
+
+  it("an expired lease is taken over, and the old owner can write nothing", async () => {
+    await store.acquireRun(key, "old", 30_000);
+    await store.startStep(key, "old", "s", "h", null);
+    expect(await store.renewLease(key, "old", 30_000)).toBe(true);
+    await sql("UPDATE crukx_runs SET lease_expires = 0");
+    await store.acquireRun(key, "new", 30_000);
+
+    const lost = (p: Promise<unknown>) =>
+      expect(p).rejects.toThrow(LeaseLostError);
+    expect(await store.renewLease(key, "old", 30_000)).toBe(false);
+    await lost(store.startStep(key, "old", "s2", "h", null));
+    await lost(store.completeStep(key, "old", "s", "{}", "h", 1, null));
+    await lost(store.failStep(key, "old", "s", "e", 1, null));
+    await lost(store.finishRun(key, "old", "completed"));
+    const step = await store.getStep(key, "s");
+    expect(step).toMatchObject({ status: "running", output: null });
+    await lost(store.copyStep(key, "old", { ...step, name: "s3" } as never));
+    expect((await store.listSteps(key)).map((s) => s.name)).toEqual(["s"]);
+    expect((await store.getRun(key))?.leaseOwner).toBe("new");
+  });
+
+  it("interrupted reuse-result side effect is not repeated", async () => {
+    const k = { ...key, tenant: "default" };
+    await store.acquireRun(k, "dead", 30_000);
+    await store.startStep(k, "dead", "charge", "h", "reuse-result");
+    await sql("UPDATE crukx_runs SET lease_expires = 0");
+    await expect(
+      crukx.workflow("wf", { runId: "r" }, (ctx) =>
+        ctx.step("charge", { sideEffect: "reuse-result" }, async () => 1),
+      ),
+    ).rejects.toThrow(SideEffectUncertainError);
+  });
+
+  it("detects tampered output", async () => {
+    const wf = () =>
+      crukx.workflow("wf", { runId: "r" }, (ctx) =>
+        ctx.step("a", {}, async () => ({ ok: true })),
+      );
+    await wf();
+    await sql(`UPDATE crukx_steps SET output = '{"value":{"ok":false}}'`);
+    await expect(wf()).rejects.toThrow(IntegrityError);
+  });
+
+  it("tenant B never reads or reuses tenant A's results, also when forking", async () => {
+    const a = new Crukx({ store, tenant: "acme" });
+    const b = new Crukx({ store, tenant: "globex" });
+    await a.workflow("wf", { runId: "main" }, (ctx) =>
+      ctx.step("s", { input: 1 }, async () => "secret"),
+    );
+    expect(await b.getRun("wf", "main")).toBeUndefined();
+    const out = await b.workflow(
+      "wf",
+      { runId: "alt", forkFrom: "main" },
+      (ctx) => ctx.step("s", { input: 1 }, async () => "mine"),
+    );
+    expect(out).toBe("mine");
+  });
+
+  it("forks: matching steps are reused, changed ones execute", async () => {
+    const calls: string[] = [];
+    const story = (runId: string, ending: string, forkFrom?: string) =>
+      crukx.workflow(
+        "story",
+        { runId, ...(forkFrom ? { forkFrom } : {}) },
+        async (ctx) => {
+          const plot = await ctx.step("plot", { input: "sci-fi" }, async () => {
+            calls.push("plot");
+            return "p";
+          });
+          return ctx.step("ending", { input: [plot, ending] }, async () => {
+            calls.push(ending);
+            return ending;
+          });
+        },
+      );
+    await story("main", "happy");
+    expect(await story("alt", "dark", "main")).toBe("dark");
+    expect(await story("alt", "dark", "main")).toBe("dark");
+    expect(calls).toEqual(["plot", "happy", "dark"]);
+  });
+
+  it("parallel steps in one run all record", async () => {
+    const out = await crukx.workflow("wf", { runId: "r" }, (ctx) =>
+      Promise.all(
+        Array.from({ length: 25 }, (_, i) =>
+          ctx.step(`s${i}`, { input: i }, async () => i),
+        ),
+      ),
+    );
+    expect(out).toEqual(Array.from({ length: 25 }, (_, i) => i));
+    expect((await crukx.getRun("wf", "r"))?.steps).toHaveLength(25);
+  });
+
+  it("accepts drivers that return a bare array of rows (neon(), postgres.js)", async () => {
+    const bare = new PostgresStore({
+      query: async (text, params) => {
+        const r = await client.query(text, params);
+        return Array.isArray(r) ? r : r.rows;
+      },
+    });
+    const c = new Crukx({ store: bare });
+    expect(
+      await c.workflow("wf", { runId: "r" }, (ctx) =>
+        ctx.step("a", {}, async () => 1),
+      ),
+    ).toBe(1);
+    c.close();
+    expect((await store.getRun({ ...key, tenant: "default" }))?.status).toBe(
+      "completed",
+    );
+  });
+});
+
+describe.skipIf(!url)("PostgresStore on a real server", () => {
+  const fixture = join(import.meta.dirname, "fixtures", "research.mjs");
+  const run = (counts: string, mode: string) =>
+    spawnSync(process.execPath, [fixture, url as string, counts, mode], {
+      encoding: "utf8",
+    });
+
+  it("process killed mid-step: waits for the lease, then resumes without redoing work", async () => {
+    const counts = join(mkdtempSync(join(tmpdir(), "crukx-")), "counts");
+    expect(run(counts, "kill").status).not.toBe(0);
+    const report = await crukx.getRun("research-agent", "research-001");
+    expect(report?.run.status).toBe("running");
+    expect(report?.steps.find((s) => s.name === "3")?.status).toBe("running");
+
+    // The lease is still live, so nobody may take over yet.
+    expect(run(counts, "ok").stderr).toContain("RunInProgressError");
+    // Stand in for 30 s passing.
+    await sql("UPDATE crukx_runs SET lease_expires = 0");
+    const resumed = run(counts, "ok");
+    expect(resumed.stdout).toContain(
+      "Step 1: reused\nStep 2: reused\nStep 3: completed\nWorkflow completed",
+    );
+    expect(readFileSync(counts, "utf8").trim().split("\n")).toEqual([
+      "1",
+      "2",
+      "3",
+      "3",
+    ]);
+  }, 30_000);
+
+  it("a write racing a takeover either commits first or is refused, never both", async () => {
+    for (let i = 0; i < 50; i++) {
+      const rk = { ...key, runId: `race-${i}` };
+      await store.acquireRun(rk, "old", 0); // expires at once
+      const [write, takeover] = await Promise.allSettled([
+        store.startStep(rk, "old", "s", "old", null),
+        store.acquireRun(rk, "new", 30_000),
+      ]);
+      expect(takeover.status).toBe("fulfilled");
+      const step = await store.getStep(rk, "s");
+      if (write.status === "fulfilled") expect(step?.inputHash).toBe("old");
+      else {
+        expect(write.reason).toBeInstanceOf(LeaseLostError);
+        expect(step).toBeUndefined();
+      }
+    }
+  }, 60_000);
+});

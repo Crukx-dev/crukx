@@ -163,7 +163,7 @@ const KEY_WHERE = "tenant = ? AND workflow = ? AND version = ? AND run_id = ?";
 const k = (key: RunKey) =>
   [key.tenant, key.workflow, key.version, key.runId] as const;
 
-type Row = Record<string, string | number | null>;
+type Row = Record<string, unknown>;
 
 /** Local store on SQLite via node:sqlite (no native dependency). Safe across processes (WAL + busy timeout). */
 export class SqliteStore implements Store {
@@ -444,7 +444,10 @@ export class SqliteStore implements Store {
   }
 }
 
-function toRun(r: Row): RunRecord {
+/** Postgres drivers return BIGINT as a string. */
+const num = (v: unknown) => (v === null ? null : Number(v));
+
+export function toRun(r: Row): RunRecord {
   return {
     tenant: r.tenant as string,
     workflow: r.workflow as string,
@@ -452,14 +455,14 @@ function toRun(r: Row): RunRecord {
     runId: r.run_id as string,
     status: r.status as Status,
     leaseOwner: r.lease_owner as string | null,
-    leaseExpires: r.lease_expires as number | null,
-    createdAt: r.created_at as number,
-    updatedAt: r.updated_at as number,
+    leaseExpires: num(r.lease_expires),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
     error: r.error as string | null,
   };
 }
 
-function toStep(r: Row): StepRecord {
+export function toStep(r: Row): StepRecord {
   return {
     name: r.name as string,
     status: r.status as Status,
@@ -468,10 +471,10 @@ function toStep(r: Row): StepRecord {
     output: r.output as string | null,
     outputHash: r.output_hash as string | null,
     error: r.error as string | null,
-    attempts: r.attempts as number,
-    durationMs: r.duration_ms as number | null,
+    attempts: Number(r.attempts),
+    durationMs: num(r.duration_ms),
     usage: r.usage ? (JSON.parse(r.usage as string) as Usage) : null,
-    startedAt: r.started_at as number,
-    finishedAt: r.finished_at as number | null,
+    startedAt: Number(r.started_at),
+    finishedAt: num(r.finished_at),
   };
 }

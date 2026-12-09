@@ -30,6 +30,8 @@ What it does not protect against:
   step outputs in plain text. Treat it like your application database: keep it out of version
   control (`crukx init` adds it to `.gitignore`), restrict file permissions, and do not store
   secrets as step outputs.
+- **Anyone with access to the Postgres database**, when `PostgresStore` is used: the same data is in the
+  `crukx_*` tables.
 - **The integrity hash is not a signature.** It detects corruption and accidental edits; a
   party who can write the file can also rewrite the hash.
 - **Tenant isolation is an application boundary, not an access control.** Choosing the
