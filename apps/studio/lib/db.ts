@@ -1,5 +1,6 @@
 import { PostgresStore } from "@crukxdev/sdk";
 import { neon } from "@neondatabase/serverless";
+import type { Limited } from "./limits";
 
 /**
  * Store limited to one visitor. Every statement runs in a transaction that first sets
@@ -19,10 +20,19 @@ export function tenantStore(url: string, tenant: string) {
   });
 }
 
-/** Model calls by everyone in the last 24 hours: the basis of the spending limit. */
-export async function stepsToday(url: string) {
-  const [row] = await neon(url)`SELECT crukx_studio_steps_today() AS n`;
-  return Number(row?.n);
+/**
+ * Counts one use against today's limits (UTC), for this visitor and for everyone.
+ * Returns whose limit is used up, or null if the use is allowed.
+ */
+export async function take(
+  url: string,
+  kind: "call" | "request",
+  who: string,
+  limits: { visitor: number; everyone: number },
+): Promise<Limited | null> {
+  const [row] = await neon(url)`
+    SELECT crukx_studio_take(${kind}, ${who}, ${limits.visitor}::int, ${limits.everyone}::int) AS limited`;
+  return row?.limited as Limited | null;
 }
 
 /** Deletes runs nobody has touched for 48 hours. */

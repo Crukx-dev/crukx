@@ -28,7 +28,7 @@ This creates the tables and `crukx_app`, the only login the app uses, and writes
 
 - Row-level security shows each request only its own visitor's rows, and none if no visitor is set.
 - `crukx_app` cannot delete rows, change the schema or read other schemas. It can call two fixed
-  functions: count the last day's model calls, and delete runs untouched for 48 hours.
+  functions: count a use against the daily limits, and delete runs untouched for 48 hours.
 - Queries use Neon's HTTP driver, so no connections are held open.
 - A visitor is a random HTTP-only cookie. Only its hash is stored.
 - Visitors pick from fixed premises and endings; no visitor text reaches the model or the database.
@@ -37,7 +37,11 @@ This creates the tables and `crukx_app`, the only login the app uses, and writes
 
 ## Limits
 
-- `STUDIO_DAILY_STEPS` (default 400) caps model calls per day for everyone together. Add a per-IP
-  rate limit at the edge before sharing the demo widely: one person can use up the daily allowance.
+- Each network address gets 40 model calls a day (`STUDIO_VISITOR_CALLS`) and everyone together 400
+  (`STUDIO_DAILY_CALLS`). Reusing a saved step is free. Days are UTC. People behind one shared
+  address share its limit.
+- The limit relies on `x-real-ip`, which Vercel sets. On another host, make the proxy set it and
+  drop any value sent by the visitor.
+- Limits need `DATABASE_URL`; the local SQLite mode has none.
 - Old runs are deleted when someone next uses the demo, not on a timer.
 - On Postgres, a run whose server died resumes after its 30-second lease expires.

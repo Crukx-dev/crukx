@@ -1,14 +1,15 @@
 import { CrukxError } from "@crukxdev/sdk";
 import { after } from "next/server";
-import { purgeOldRuns, stepsToday } from "../../../lib/db";
+import { purgeOldRuns } from "../../../lib/db";
+import { LimitError } from "../../../lib/limits";
 import {
-  DAILY_STEPS,
   MODEL,
   client,
   databaseUrl,
   generate,
   isRateLimit,
   isRunId,
+  limiter,
   visitor,
 } from "../../../lib/server";
 import {
@@ -44,10 +45,16 @@ export async function POST(request: Request) {
   )
     return refuse(400, "Invalid request.");
 
+  const use = limiter(request.headers);
+  try {
+    await use("request");
+  } catch (e) {
+    if (e instanceof LimitError)
+      return refuse(429, "Too many requests today. Try again tomorrow.");
+    throw e;
+  }
   if (databaseUrl) {
     const url = databaseUrl;
-    if ((await stepsToday(url)) >= DAILY_STEPS)
-      return refuse(429, "The demo has reached its daily limit. Try tomorrow.");
     after(() =>
       purgeOldRuns(url).catch((e) => console.error("purge failed:", e.name)),
     );
@@ -71,7 +78,11 @@ export async function POST(request: Request) {
         ending: ending as Ending,
         model: MODEL,
         signal: interrupt.signal,
-        generate,
+        generate: async (...args) => {
+          // Only here, so reusing a saved step never counts.
+          await use("call");
+          return generate(...args);
+        },
         onStart: (step) => send({ type: "started", step }),
         onResult: (result) => send({ type: "step", result }),
       })
@@ -81,6 +92,7 @@ export async function POST(request: Request) {
             if (interrupt.signal.aborted) return;
             const code = e instanceof CrukxError ? e.code : undefined;
             if (code === "RUN_IN_PROGRESS") return send({ type: "busy" });
+            if (e instanceof LimitError) return send({ type: e.limited });
             if (isRateLimit(e)) return send({ type: "limited" });
             // Details stay in the server log.
             console.error("run failed:", e);

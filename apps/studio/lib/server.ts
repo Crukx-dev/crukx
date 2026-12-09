@@ -2,11 +2,19 @@ import { createHash, randomBytes } from "node:crypto";
 import { Crukx, type CrukxEvent } from "@crukxdev/sdk";
 import { RetryError, generateText } from "ai";
 import { cookies } from "next/headers";
-import { tenantStore } from "./db";
+import { take, tenantStore } from "./db";
+import { LimitError, anonymous, network } from "./limits";
 import type { Generate } from "./workflow";
 
 export const MODEL = process.env.STUDIO_MODEL || "openai/gpt-4.1-nano";
-export const DAILY_STEPS = Number(process.env.STUDIO_DAILY_STEPS || 400);
+/** Per day. Calls cost money; requests only cost database work, so they allow more. */
+const LIMITS = {
+  call: {
+    visitor: Number(process.env.STUDIO_VISITOR_CALLS || 40),
+    everyone: Number(process.env.STUDIO_DAILY_CALLS || 400),
+  },
+  request: { visitor: 200, everyone: 5000 },
+};
 export const databaseUrl = process.env.DATABASE_URL || undefined;
 
 const COOKIE = "studio_visitor";
@@ -44,6 +52,17 @@ export function client(tenant: string, onEvent?: (e: CrukxEvent) => void) {
     });
   if (process.env.VERCEL) throw new Error("DATABASE_URL is not set");
   return new Crukx({ tenant, onEvent });
+}
+
+/** Counts uses against the caller's daily limits; throws LimitError when one is used up. */
+export function limiter(headers: Headers) {
+  const url = databaseUrl;
+  if (!url) return async () => {};
+  const who = anonymous(network(headers), url);
+  return async (kind: "call" | "request") => {
+    const limited = await take(url, kind, who, LIMITS[kind]);
+    if (limited) throw new LimitError(limited);
+  };
 }
 
 /** The AI provider refused because too many requests were made recently. */

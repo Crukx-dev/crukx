@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { Crukx } from "@crukxdev/sdk";
 import { neon } from "@neondatabase/serverless";
 import { describe, expect, it } from "vitest";
-import { purgeOldRuns, stepsToday, tenantStore } from "../lib/db";
+import { purgeOldRuns, take, tenantStore } from "../lib/db";
 
 // Runs against the real Studio database as the restricted role, under random tenants.
 const env = existsSync(".env.local") ? readFileSync(".env.local", "utf8") : "";
@@ -61,6 +61,8 @@ describe.skipIf(!url)("database isolation", { timeout: 60_000 }, () => {
     "ALTER TABLE crukx_runs DISABLE ROW LEVEL SECURITY",
     "DROP POLICY crukx_tenant ON crukx_runs",
     "SELECT * FROM crukx_schema",
+    "SELECT * FROM crukx_studio_usage",
+    "UPDATE crukx_studio_usage SET uses = 0",
     "CREATE TABLE public.mine (id int)",
     "CREATE ROLE mine",
     "SET ROLE neondb_owner",
@@ -72,9 +74,21 @@ describe.skipIf(!url)("database isolation", { timeout: 60_000 }, () => {
     );
   });
 
-  it("exposes only a count and a purge across visitors", async () => {
-    expect(await stepsToday(url)).toBeGreaterThanOrEqual(2);
+  it("purging keeps recent runs", async () => {
     await purgeOldRuns(url);
     expect(await run(alice, "changed")).toBe("alice");
+  });
+
+  it("allows exactly the limit when many requests arrive at once", async () => {
+    const use = (who: string, everyone = 1e9) =>
+      take(url, "call", who, { visitor: 5, everyone });
+    const results = await Promise.all(
+      Array.from({ length: 20 }, () => use(alice)),
+    );
+    expect(results.filter((r) => r === null)).toHaveLength(5);
+    expect(results.filter((r) => r === "visitor")).toHaveLength(15);
+    // Another visitor is unaffected, unless everyone's limit is used up.
+    expect(await use(bob)).toBeNull();
+    expect(await use(bob, 1)).toBe("everyone");
   });
 });
