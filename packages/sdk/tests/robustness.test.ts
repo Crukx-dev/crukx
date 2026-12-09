@@ -305,10 +305,16 @@ describe("many real processes executing the same run", () => {
         p.stdout.on("data", (d) => {
           out += d;
         });
+        // Node 22 warns on stderr that SQLite is experimental; only a failed exit matters.
+        let err = "";
         p.stderr.on("data", (d) => {
-          out += d;
+          err += d;
         });
-        return new Promise<string>((r) => p.on("close", () => r(out.trim())));
+        return new Promise<string>((r) =>
+          p.on("close", (code) =>
+            r(code === 0 ? out.trim() : `exit ${code}: ${err}`),
+          ),
+        );
       }),
     );
     expect(results).toEqual(Array(processes).fill("ab"));
