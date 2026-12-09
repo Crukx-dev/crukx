@@ -4,7 +4,7 @@
 a crash, timeout or failed step never makes you pay for finished work again.
 
 ```bash
-npx crukx init        # or: npm install @crukx/sdk
+npx crukx init        # or: npm install @crukxdev/sdk
 ```
 
 Requires Node ≥ 22.13. Zero runtime dependencies.
@@ -12,7 +12,7 @@ Requires Node ≥ 22.13. Zero runtime dependencies.
 ## 60-second example
 
 ```ts
-import { Crukx } from "@crukx/sdk";
+import { Crukx } from "@crukxdev/sdk";
 
 const crukx = new Crukx(); // state in ./.crukx/state.db
 
@@ -78,7 +78,7 @@ Full contract: [`docs/contracts.md`](https://github.com/Crukx-dev/crukx/blob/mai
 
 ```ts
 import { generateText } from "ai";
-import { generateTextStep } from "@crukx/sdk/ai";
+import { generateTextStep } from "@crukxdev/sdk/ai";
 
 const { text } = await generateTextStep(ctx, "research", generateText, { model, prompt });
 ```
@@ -94,7 +94,7 @@ Bring your own driver; the SDK adds none:
 
 ```ts
 import { neon } from "@neondatabase/serverless";
-import { Crukx, PostgresStore } from "@crukx/sdk";
+import { Crukx, PostgresStore } from "@crukxdev/sdk";
 
 const store = new PostgresStore(neon(process.env.DATABASE_URL!)); // or a `pg` Pool
 await store.migrate(); // once per deploy; creates crukx_* tables if missing
@@ -128,7 +128,7 @@ when not to, and the rules above.
 
 | Path | |
 |---|---|
-| `packages/sdk` | `@crukx/sdk` |
+| `packages/sdk` | `@crukxdev/sdk` |
 | `packages/cli` | `crukx` CLI (`init`, `inspect`) |
 | `skills/crukx` | Agent skill |
 | `docs/` | Contract, audit notes |

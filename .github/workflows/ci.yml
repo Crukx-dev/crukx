@@ -39,11 +39,11 @@ jobs:
           (cd packages/sdk && pnpm pack --pack-destination /tmp/pkg)
           (cd packages/cli && pnpm pack --pack-destination /tmp/pkg)
           mkdir /tmp/smoke && cd /tmp/smoke && npm init -y >/dev/null
-          npm install /tmp/pkg/crukx-sdk-*.tgz /tmp/pkg/crukx-0*.tgz
+          npm install /tmp/pkg/crukxdev-sdk-*.tgz /tmp/pkg/crukx-0*.tgz
           npx crukx init --no-install
           test -f .claude/skills/crukx/SKILL.md
           cat > smoke.mjs <<'JS'
-          import { Crukx } from "@crukx/sdk";
+          import { Crukx } from "@crukxdev/sdk";
           const c = new Crukx();
           const r = await c.workflow("smoke", { runId: "r1" }, (ctx) => ctx.step("s", {}, async () => 42));
           if (r !== 42) process.exit(1);

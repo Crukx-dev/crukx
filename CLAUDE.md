@@ -8,4 +8,4 @@ Contributor rules: `CONTRIBUTING.md`.
 - Tests prove behaviour with real execution (child processes for crash tests). Never fabricate
   telemetry, benchmarks or successful execution.
 - Never silently replay side effects; never report failed or interrupted work as successful.
-- `@crukx/sdk` keeps zero runtime dependencies.
+- `@crukxdev/sdk` keeps zero runtime dependencies.

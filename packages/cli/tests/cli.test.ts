@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Crukx } from "@crukx/sdk";
+import { Crukx } from "@crukxdev/sdk";
 import { describe, expect, it } from "vitest";
 
 const bin = join(import.meta.dirname, "..", "dist", "cli.js");
@@ -104,7 +104,7 @@ describe("crukx inspect", () => {
       env: { PATH: "/nonexistent" },
     });
     expect(r.status).toBe(1);
-    expect(r.stderr).toContain("pnpm add @crukx/sdk failed");
+    expect(r.stderr).toContain("pnpm add @crukxdev/sdk failed");
     expect(r.stderr).not.toContain("    at ");
   });
 

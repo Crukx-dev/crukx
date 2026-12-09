@@ -11,7 +11,7 @@ Include affected version, reproduction steps and impact. We acknowledge within 2
 
 Developer preview: only the latest `0.x` release receives fixes.
 
-## Security model of `@crukx/sdk`
+## Security model of `@crukxdev/sdk`
 
 What the SDK protects:
 
