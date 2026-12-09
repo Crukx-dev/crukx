@@ -5,7 +5,7 @@ description: Make multi-step AI workflows resumable so completed LLM/agent steps
 
 # Crukx — don't lose completed AI work
 
-`@crukx/sdk` records each completed step of a workflow. Rerunning the workflow with the same
+`@crukxdev/sdk` records each completed step of a workflow. Rerunning the workflow with the same
 `runId` returns stored results for completed steps and executes only what is missing, failed
 or changed.
 
@@ -24,15 +24,15 @@ or changed.
 ## Install
 
 ```bash
-npx crukx init          # installs @crukx/sdk, ignores .crukx/, adds this skill
+npx crukx init          # installs @crukxdev/sdk, ignores .crukx/, adds this skill
 # or
-npm install @crukx/sdk
+npm install @crukxdev/sdk
 ```
 
 ## API
 
 ```ts
-import { Crukx } from "@crukx/sdk";
+import { Crukx } from "@crukxdev/sdk";
 
 const crukx = new Crukx();          // state in ./.crukx/state.db (override: dbPath or CRUKX_DB)
 
@@ -57,7 +57,7 @@ const summary = await crukx.workflow(
 With the AI SDK, plain `generateText` calls need no manual input or usage:
 
 ```ts
-import { generateTextStep } from "@crukx/sdk/ai";
+import { generateTextStep } from "@crukxdev/sdk/ai";
 const { text } = await generateTextStep(ctx, "research", generateText, { model, prompt });
 ```
 
@@ -103,7 +103,7 @@ rely on `.crukx/` there. Use Postgres with the driver the project already has:
 
 ```ts
 import { neon } from "@neondatabase/serverless"; // or: new pg.Pool({ connectionString })
-import { Crukx, PostgresStore } from "@crukx/sdk";
+import { Crukx, PostgresStore } from "@crukxdev/sdk";
 
 const store = new PostgresStore(neon(process.env.DATABASE_URL!));
 await store.migrate(); // run once per deploy (a script), not on every request

@@ -129,6 +129,8 @@ export interface Store {
 }
 
 const SCHEMA_VERSION = 1;
+/** How long to wait for another process's lock. */
+const BUSY_MS = 5000;
 
 const MIGRATIONS: Record<number, string> = {
   1: `
@@ -189,9 +191,31 @@ export class SqliteStore implements Store {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.#db = new DatabaseSync(path);
     this.#db.exec(
-      "PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL;",
+      `PRAGMA busy_timeout = ${BUSY_MS}; PRAGMA synchronous = FULL;`,
     );
+    this.#enableWal();
     this.#migrate();
+  }
+
+  /**
+   * SQLite reports "database is locked" at once, ignoring busy_timeout, when several processes
+   * switch a new database to WAL together. Retry here so that starting together is safe.
+   */
+  #enableWal() {
+    const deadline = Date.now() + BUSY_MS;
+    for (;;) {
+      try {
+        this.#db.exec("PRAGMA journal_mode = WAL");
+        return;
+      } catch (e) {
+        const busy = ((e as { errcode?: number }).errcode ?? 0) % 256 === 5;
+        if (!busy || Date.now() > deadline) {
+          this.#db.close();
+          throw e;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
   }
 
   #migrate() {

@@ -13,7 +13,7 @@ const SKILL = join(
 const HELP = `crukx — durable AI workflows
 
 Usage:
-  crukx init [--no-install]          set up @crukx/sdk in the current project
+  crukx init [--no-install]          set up @crukxdev/sdk in the current project
   crukx inspect <workflow> <runId> [--version v] [--tenant t] [--db path]
                                      show a run's steps and status
   crukx help`;
@@ -37,7 +37,7 @@ function init(cwd: string, install: boolean): number {
   const [major = 0, minor = 0] = process.versions.node.split(".").map(Number);
   if (major < 22 || (major === 22 && minor < 13)) {
     console.warn(
-      `! Node ${process.versions.node}: @crukx/sdk needs Node >= 22.13 (node:sqlite).`,
+      `! Node ${process.versions.node}: @crukxdev/sdk needs Node >= 22.13 (node:sqlite).`,
     );
   }
 
@@ -51,7 +51,7 @@ function init(cwd: string, install: boolean): number {
           ? "bun"
           : "npm";
     const args =
-      pm === "npm" ? ["install", "@crukx/sdk"] : ["add", "@crukx/sdk"];
+      pm === "npm" ? ["install", "@crukxdev/sdk"] : ["add", "@crukxdev/sdk"];
     console.log(`→ ${pm} ${args.join(" ")}`);
     try {
       // Windows ships package managers as .cmd shims, which need a shell.
@@ -62,7 +62,7 @@ function init(cwd: string, install: boolean): number {
       });
     } catch (e) {
       console.error(
-        `✗ ${pm} ${args.join(" ")} failed: ${(e as Error).message}\n  Install @crukx/sdk manually, then run \`crukx init --no-install\`.`,
+        `✗ ${pm} ${args.join(" ")} failed: ${(e as Error).message}\n  Install @crukxdev/sdk manually, then run \`crukx init --no-install\`.`,
       );
       return 1;
     }
@@ -87,7 +87,7 @@ function init(cwd: string, install: boolean): number {
 
   console.log(`
 Next:
-  import { Crukx } from "@crukx/sdk";
+  import { Crukx } from "@crukxdev/sdk";
   const crukx = new Crukx();
   await crukx.workflow("my-workflow", { runId: "run-1" }, async (ctx) => {
     const a = await ctx.step("first", { input: { prompt } }, async () => callModel(prompt));
@@ -118,7 +118,7 @@ async function inspect(args: string[], cwd: string): Promise<number> {
     console.error(`No state at ${dbPath}`);
     return 1;
   }
-  const { Crukx, SqliteStore } = await import("@crukx/sdk");
+  const { Crukx, SqliteStore } = await import("@crukxdev/sdk");
   let crukx: InstanceType<typeof Crukx>;
   try {
     // Read-only: inspecting never creates tables, migrates or locks the file.
