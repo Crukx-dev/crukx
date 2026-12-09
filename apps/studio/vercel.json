@@ -1,0 +1,5 @@
+{
+  "functions": {
+    "app/api/runs/route.ts": { "maxDuration": 60, "supportsCancellation": true }
+  }
+}

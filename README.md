@@ -129,6 +129,7 @@ when not to, and the rules above.
 | Path | |
 |---|---|
 | `packages/sdk` | `@crukxdev/sdk` |
+| `apps/studio` | Demo: interrupt, resume and branch a story |
 | `packages/cli` | `crukx` CLI (`init`, `inspect`) |
 | `skills/crukx` | Agent skill |
 | `docs/` | Contract |
