@@ -49,13 +49,28 @@ const statements = [
        WITH CHECK (tenant = current_setting('crukx.tenant', true))`,
   ]),
   // The only two things the app may do across visitors, each as a fixed function.
-  `CREATE OR REPLACE FUNCTION crukx_studio_steps_today() RETURNS bigint
-     LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-       SELECT count(*) FROM public.crukx_events
-       WHERE type IN ('step.executed', 'step.failed')
-         AND at > (extract(epoch FROM now()) * 1000)::bigint - 86400000 $$`,
+  "DROP FUNCTION IF EXISTS crukx_studio_steps_today()",
+  `CREATE TABLE IF NOT EXISTS crukx_studio_usage (
+     day date NOT NULL, kind text NOT NULL, who text NOT NULL, uses integer NOT NULL,
+     PRIMARY KEY (day, kind, who))`,
+  "ALTER TABLE crukx_studio_usage ENABLE ROW LEVEL SECURITY",
+  "REVOKE ALL ON crukx_studio_usage FROM PUBLIC, crukx_app",
+  // Each upsert locks its counter row, so simultaneous requests cannot slip past a limit.
+  `CREATE OR REPLACE FUNCTION crukx_studio_take(p_kind text, p_who text, p_visitor int, p_everyone int)
+     RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+     DECLARE today date := (now() AT TIME ZONE 'utc')::date;
+     BEGIN
+       INSERT INTO public.crukx_studio_usage AS u VALUES (today, p_kind, p_who, 1)
+         ON CONFLICT (day, kind, who) DO UPDATE SET uses = u.uses + 1 WHERE u.uses < p_visitor;
+       IF NOT FOUND THEN RETURN 'visitor'; END IF;
+       INSERT INTO public.crukx_studio_usage AS u VALUES (today, p_kind, '*', 1)
+         ON CONFLICT (day, kind, who) DO UPDATE SET uses = u.uses + 1 WHERE u.uses < p_everyone;
+       IF NOT FOUND THEN RETURN 'everyone'; END IF;
+       RETURN NULL;
+     END $$`,
   `CREATE OR REPLACE FUNCTION crukx_studio_purge() RETURNS void
      LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+       DELETE FROM public.crukx_studio_usage WHERE day < (now() AT TIME ZONE 'utc')::date - 1;
        WITH old AS (
          DELETE FROM public.crukx_runs
          WHERE updated_at < (extract(epoch FROM now()) * 1000)::bigint - 172800000
@@ -64,8 +79,8 @@ const statements = [
          WHERE (s.tenant, s.workflow, s.version, s.run_id) = (o.tenant, o.workflow, o.version, o.run_id))
        DELETE FROM public.crukx_events e USING old o
          WHERE (e.tenant, e.workflow, e.version, e.run_id) = (o.tenant, o.workflow, o.version, o.run_id) $$`,
-  "REVOKE ALL ON FUNCTION crukx_studio_steps_today(), crukx_studio_purge() FROM PUBLIC",
-  "GRANT EXECUTE ON FUNCTION crukx_studio_steps_today(), crukx_studio_purge() TO crukx_app",
+  "REVOKE ALL ON FUNCTION crukx_studio_take(text, text, int, int), crukx_studio_purge() FROM PUBLIC",
+  "GRANT EXECUTE ON FUNCTION crukx_studio_take(text, text, int, int), crukx_studio_purge() TO crukx_app",
   // A stuck or leaked connection cannot hold the database.
   "ALTER ROLE crukx_app SET statement_timeout = '10s'",
   "ALTER ROLE crukx_app SET idle_in_transaction_session_timeout = '10s'",

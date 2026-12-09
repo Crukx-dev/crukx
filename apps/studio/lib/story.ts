@@ -37,4 +37,4 @@ export interface StepResult {
 export type StreamMessage =
   | { type: "started"; step: StepName }
   | { type: "step"; result: StepResult }
-  | { type: "done" | "busy" | "limited" | "failed" };
+  | { type: "done" | "busy" | "limited" | "visitor" | "everyone" | "failed" };

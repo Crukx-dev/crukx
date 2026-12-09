@@ -45,6 +45,14 @@ const STATUS: Record<Status, string> = {
   done: "Finished",
   failed: "Stopped",
 };
+const LIMITED: Record<string, string> = {
+  limited:
+    "The AI provider is limiting requests. Finished steps are saved; resume in a minute.",
+  visitor:
+    "You have used today's AI calls for this demo. Finished steps are saved; resume tomorrow.",
+  everyone:
+    "The demo has used today's AI calls. Finished steps are saved; resume tomorrow.",
+};
 const title = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 const ms = (n: number | null) =>
@@ -137,10 +145,7 @@ export function Studio() {
         const last = await stream(r, stop.signal);
         if (last === "done")
           return patch(r.id, () => ({ status: "done", active: undefined }));
-        if (last === "limited")
-          return fail(
-            "The AI provider is limiting requests. Finished steps are saved; resume in a minute.",
-          );
+        if (last && last in LIMITED) return fail(LIMITED[last] as string);
         if (last !== "busy" || Date.now() > deadline)
           return fail(
             "This run stopped early. Finished steps are saved; resume to continue.",
