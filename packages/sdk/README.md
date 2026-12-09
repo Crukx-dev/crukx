@@ -118,6 +118,13 @@ npx crukx inspect research-agent research-001
 `step.reused` events carry `avoided: { durationMs, usage }` — the time, tokens and cost the
 original execution took, i.e. what reuse saved. Only provider-reported numbers; nothing estimated.
 
+### Dashboard
+
+Create an API key at [crukx.dev/app/sdk](https://crukx.dev/app/sdk) and set `CRUKX_API_KEY` where your
+code runs. Your runs, failures and savings then show up there. Without a key nothing is sent. With
+one, the SDK sends names, timings, token counts and costs, never step inputs, results or error
+messages. [What is sent](https://crukx.dev/docs#monitor)
+
 ## For coding agents
 
 `npx crukx init` installs an agent skill at `.claude/skills/crukx/SKILL.md` and

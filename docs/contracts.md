@@ -11,6 +11,7 @@ const crukx = new Crukx({
   dbPath?: string,          // default: $CRUKX_DB or ./.crukx/state.db; ":memory:" allowed
   tenant?: string,          // default: "default"; part of every key
   onEvent?: (e: CrukxEvent) => void,
+  apiKey?: string,          // default: $CRUKX_API_KEY; without a key nothing is sent
 });
 
 const result = await crukx.workflow(
@@ -71,8 +72,19 @@ A step's return value must be plain JSON (objects, arrays, strings, finite numbe
 
 `run.started`, `step.executed`, `step.reused`, `step.failed`, `run.completed`, `run.failed` — each with tenant, workflow, version, runId, timestamp; step events carry `durationMs` and `usage` (tokens, cost) where reported. `step.reused` carries the original execution's duration and usage as `avoided`.
 
+## Monitoring
+
+With an API key, events are also sent to `https://crukx.dev/api/sdk/events` (override: `CRUKX_API_URL`) as `{ "schema": "crukx.sdk/v1", "events": [...] }`, at most 200 per request.
+
+Sent per event: id, time, type, workflow, version, run id, step name, duration, input and output tokens, cost, model, and the error's type. Never sent: step inputs, results, error messages, tenant.
+
+- Delivery is best effort. Undelivered events are dropped, reported once on stderr, and never change a workflow's outcome.
+- `crukx.workflow()` waits for delivery before it returns, for at most a few seconds. After a failure nothing is sent for 30 s, so an outage does not slow down every run.
+- A process that is killed may lose events from its last second.
+
 ## Changelog
 
+- 2026-12-10: added `apiKey` and `CRUKX_API_KEY` for the dashboard. Additive and off without a key; no migration needed.
 - 2026-12-10: the package is named `@crukxdev/sdk` (was `@crukx/sdk`, never published). Migration: change the import path; behaviour and stored state are unchanged.
 - 2026-12-09: added `@crukxdev/sdk/ai` with `generateTextStep`. Its step input is the model's provider and id plus all options except callbacks, `headers`, `abortSignal`, `timeout`, `maxRetries` and telemetry settings. Additive; no migration needed.
 - 2026-12-09: added `PostgresStore` and the `PostgresClient` type. Additive; no migration needed.

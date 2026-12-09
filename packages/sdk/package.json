@@ -1,9 +1,9 @@
 {
   "name": "@crukxdev/sdk",
-  "version": "0.1.0-preview.0",
+  "version": "0.1.0-preview.1",
   "description": "Durable AI workflows: completed steps survive crashes and are reused, not recomputed.",
   "license": "MIT",
-  "homepage": "https://github.com/Crukx-dev/crukx#readme",
+  "homepage": "https://crukx.dev/sdk",
   "bugs": "https://github.com/Crukx-dev/crukx/issues",
   "repository": {
     "type": "git",

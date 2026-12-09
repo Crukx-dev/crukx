@@ -10,6 +10,7 @@ import {
   SideEffectUncertainError,
 } from "./errors.js";
 import { canonicalize, sha256 } from "./json.js";
+import { Monitor } from "./monitor.js";
 import {
   type CrukxEvent,
   type RunKey,
@@ -30,6 +31,12 @@ export interface CrukxOptions {
   tenant?: string;
   /** Called for every run/step event. Exceptions thrown here are logged, never fail the workflow. */
   onEvent?: (event: CrukxEvent) => void;
+  /**
+   * Shows runs in your dashboard at https://crukx.dev/app/sdk. Default: $CRUKX_API_KEY.
+   * Without a key nothing is sent. Sends names, timings, token counts and costs; never step
+   * inputs, results or error messages. Pass "" to turn it off.
+   */
+  apiKey?: string;
 }
 
 export interface WorkflowOptions {
@@ -97,6 +104,7 @@ export class Crukx {
   readonly #store: Store;
   readonly #tenant: string;
   readonly #onEvent: ((e: CrukxEvent) => void) | undefined;
+  readonly #monitor: Monitor | undefined;
 
   constructor(options: CrukxOptions = {}) {
     this.#tenant = options.tenant ?? "default";
@@ -109,6 +117,8 @@ export class Crukx {
           join(process.cwd(), ".crukx", "state.db"),
       );
     this.#onEvent = options.onEvent;
+    const apiKey = options.apiKey ?? process.env.CRUKX_API_KEY;
+    if (apiKey) this.#monitor = new Monitor(apiKey);
   }
 
   async workflow<T>(
@@ -161,6 +171,8 @@ export class Crukx {
       throw e;
     } finally {
       clearInterval(heartbeat);
+      // Serverless platforms may freeze the process as soon as the caller responds.
+      await this.#monitor?.flush();
     }
   }
 
@@ -328,6 +340,7 @@ export class Crukx {
     } catch (e) {
       console.error("[crukx] failed to record event:", event.type, e);
     }
+    this.#monitor?.add(event);
     try {
       this.#onEvent?.(event);
     } catch (e) {
