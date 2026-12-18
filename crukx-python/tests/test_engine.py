@@ -44,7 +44,8 @@ def test_returns_same_shape_on_first_and_reuse() -> None:
 
     first = wf()
     second = wf()
-    assert first == {"y": 1}
+    # None is JSON null and is kept, as Node keeps null (only JS `undefined` is dropped).
+    assert first == {"x": None, "y": 1}
     assert second == first
 
 
@@ -340,7 +341,8 @@ def test_never_touches_running_runs() -> None:
         (now - 2 * 86400000,),
     )
     db.execute(
-        "INSERT INTO steps (tenant,workflow,version,run_id,name,status,input_hash,side_effect,attempts,started_at)"
+        "INSERT INTO steps (tenant,workflow,version,run_id,name,status,input_hash,"
+        "side_effect,attempts,started_at)"
         " VALUES ('default','wf','0','stale','charge','running','x','reuse-result',1,0)",
     )
     db.commit()

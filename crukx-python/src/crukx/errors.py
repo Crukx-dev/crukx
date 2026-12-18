@@ -138,11 +138,18 @@ class FatalStepError(CrukxError):
         self.step = step
         self.cause = cause
 
+    @classmethod
+    def recorded(cls, step: str, error: str) -> FatalStepError:
+        """The error re-raised on resume, rebuilt from the recorded message."""
+        prefix = f'step "{step}" failed fatally: '
+        reason = error.removeprefix("FatalStepError: ").removeprefix("FATAL_STEP: ")
+        return cls(step, reason.removeprefix(prefix))
+
 
 class StepTimeoutError(CrukxError):
     """A step did not complete within its per-step timeout."""
 
-    def __init__(self, step: str, timeout_ms: int) -> None:
+    def __init__(self, step: str, timeout_ms: float) -> None:
         super().__init__(
             "STEP_TIMEOUT",
             f'step "{step}" did not complete within {timeout_ms} ms',

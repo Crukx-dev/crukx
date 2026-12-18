@@ -1,14 +1,18 @@
 """Crukx durable workflow engine for Python.
 
-Mirrors the TypeScript SDK's ``Crukx`` class: completed steps survive crashes
-and are reused, not recomputed. Uses the same SQLite schema as the TS SDK so
-Python and Node can share a single state database.
+Mirrors the TypeScript SDK's ``Crukx`` class: completed steps survive crashes and are reused,
+not recomputed. Uses the same SQLite schema, canonical JSON, hashes, idempotency keys and event
+shapes as the TypeScript SDK, so Python and Node can share one state database.
 """
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
+import math
 import os
+import socket
 import threading
 import time
 import uuid
@@ -30,46 +34,65 @@ from .json import canonicalize, sha256
 from .store import Store
 
 LEASE_TTL_MS = 30_000
+#: Same upper bound as the TypeScript SDK (Node's setTimeout limit).
+MAX_TIMEOUT_MS = 2**31 - 1
+_DAY_MS = 24 * 60 * 60 * 1000
+
+#: Usage fields that are summed across ``report_usage`` calls, by their stored (TS) names.
+_SUMMED = ("inputTokens", "outputTokens", "costUsd")
+#: Python spellings accepted by ``report_usage``; stored under the TypeScript names.
+_USAGE_ALIASES = {
+    "input_tokens": "inputTokens",
+    "output_tokens": "outputTokens",
+    "cost_usd": "costUsd",
+}
+
+
+def _read(path: str, link: bool = False) -> str:
+    try:
+        if link:
+            return os.readlink(path).strip()
+        with open(path) as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
 
 
 def _machine_id() -> str:
-    """Identify this machine + PID namespace so a dead process's lease can be taken over."""
-    try:
-        import socket
-
-        hostname = socket.gethostname()
-    except OSError:
-        hostname = "unknown"
-    boot_id = ""
-    pid_ns = ""
-    try:
-        with open("/proc/sys/kernel/random/boot_id", "r") as fh:
-            boot_id = fh.read().strip()
-    except OSError:
-        pass
-    try:
-        with open("/proc/self/ns/pid", "r") as fh:
-            pid_ns = "".join(ch for ch in fh.read() if ch.isdigit())
-    except OSError:
-        pass
-    return "/".join([hostname.replace(":", "_"), boot_id, pid_ns])
+    """Same identity as the TS SDK: hostname / boot id / PID namespace."""
+    return "/".join(
+        [
+            socket.gethostname().replace(":", "_"),
+            _read("/proc/sys/kernel/random/boot_id"),
+            "".join(ch for ch in _read("/proc/self/ns/pid", link=True) if ch.isdigit()),
+        ]
+    )
 
 
-def _is_owner_dead(owner: str, machine: str) -> bool:
+_MACHINE = _machine_id()
+
+
+def _is_owner_dead(owner: str) -> bool:
+    """A lease owner on this machine and PID namespace whose process is gone can be taken over."""
+    # On Windows, os.kill(pid, 0) terminates the process instead of probing it.
+    if os.name == "nt":
+        return False
     parts = owner.split(":")
-    if len(parts) < 2:
+    if len(parts) < 2 or parts[0] != _MACHINE:
         return False
     try:
         pid = int(parts[1])
     except ValueError:
         return False
-    if parts[0] != machine or pid <= 0 or pid == os.getpid():
+    if pid <= 0 or pid == os.getpid():
         return False
     try:
         os.kill(pid, 0)
         return False
-    except OSError as exc:
-        return exc.errno == 3  # ESRCH
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
 
 
 def _now() -> int:
@@ -77,26 +100,48 @@ def _now() -> int:
 
 
 def _message(exc: BaseException) -> str:
-    if isinstance(exc, NonSerializableError):
+    if isinstance(exc, (NonSerializableError, FatalStepError)):
         return exc.message
-    if isinstance(exc, Exception):
-        return f"{type(exc).__name__}: {exc}"
-    return str(exc)
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _limit(what: str, value: Any) -> float | None:
+    """A retention option: None or 0 disables it; otherwise a positive finite number."""
+    if value is None or (value == 0 and not isinstance(value, bool)):
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise InvalidArgumentError(f"{what} must be a positive number, or 0 to disable")
+    return float(value)
 
 
 class StepContext:
+    """Passed to a step's fn."""
+
     def __init__(self, attempt: int, idempotency_key: str) -> None:
+        #: 1 on the first execution of this step in this run, 2 on the next, ...
         self.attempt = attempt
+        #: Pass to APIs that deduplicate by idempotency key; same value as the TypeScript SDK's.
         self.idempotency_key = idempotency_key
+        #: Set when the step times out (``timeout_ms``). Check it to stop work early.
+        self.cancelled = threading.Event()
         self._usage: dict[str, Any] | None = None
 
     def report_usage(self, usage: dict[str, Any]) -> None:
+        """Report provider usage. Token counts and cost are summed; model/provider replaced."""
+        incoming = {_USAGE_ALIASES.get(k, k): v for k, v in usage.items() if v is not None}
         if self._usage is None:
-            self._usage = dict(usage)
-        else:
-            for k, v in usage.items():
-                if v is not None:
-                    self._usage[k] = (self._usage.get(k) or 0) + v
+            self._usage = incoming
+            return
+        for k, v in incoming.items():
+            if k in _SUMMED:
+                self._usage[k] = (self._usage.get(k) or 0) + v
+            else:
+                self._usage[k] = v
 
     @property
     def usage(self) -> dict[str, Any] | None:
@@ -146,14 +191,12 @@ class Crukx:
         if not isinstance(tenant, str) or tenant == "":
             raise InvalidArgumentError("tenant must be a non-empty string")
         self._tenant = tenant
+        self._retention_days = _limit("retentionDays", options.get("retentionDays"))
+        self._max_size_bytes = _limit("maxSizeBytes", options.get("maxSizeBytes"))
+        store = store or options.get("store")
         db_path = options.get("dbPath") or os.environ.get("CRUKX_DB") or ".crukx/state.db"
         self._store: Store = store or Store(db_path)
         self._on_event = options.get("onEvent")
-        self._retention_days = options.get("retentionDays")
-        self._max_size_bytes = options.get("maxSizeBytes")
-        self._machine = _machine_id()
-        self._heartbeat_stop = threading.Event()
-        self._heartbeat_thread: threading.Thread | None = None
 
     # ---- public API ----
 
@@ -181,43 +224,37 @@ class Crukx:
                 raise InvalidArgumentError("forkFrom must be a non-empty string")
             fork_key = {**key, "run_id": fork_from}
 
-        owner = f"{self._machine}:{os.getpid()}:{uuid.uuid4()}"
-        self._store.acquire_run(
-            key, owner, LEASE_TTL_MS, lambda o: _is_owner_dead(o, self._machine)
-        )
-        seen: set[str] = set()
-        ctx = WorkflowContext(self, key, owner, seen, fork_key)
-
-        # Retention / size-cap maintenance on completed runs (never the current run).
+        # Before taking the lease, so compaction never delays the heartbeat. Only completed runs
+        # are deleted; maintenance failures are logged and never fail the workflow.
         try:
             self._evict()
-        except Exception as exc:  # telemetry never changes outcome
-            print(f"[crukx] eviction failed: {exc}")
+        except Exception as exc:
+            print(f"[crukx] retention failed: {exc}")
 
-        self._heartbeat_stop.clear()
-        self._heartbeat_thread = threading.Thread(
-            target=self._renew_loop, args=(key, owner, LEASE_TTL_MS), daemon=True
-        )
-        self._heartbeat_thread.start()
+        owner = f"{_MACHINE}:{os.getpid()}:{uuid.uuid4()}"
+        self._store.acquire_run(key, owner, LEASE_TTL_MS, _is_owner_dead)
+        ctx = WorkflowContext(self, key, owner, set(), fork_key)
 
+        # One heartbeat per execution: workflows run concurrently on one Crukx (threads).
+        stop = threading.Event()
+        heartbeat = threading.Thread(target=self._renew_loop, args=(key, owner, stop), daemon=True)
+        heartbeat.start()
         try:
-            self._emit({**key, "at": _now(), "type": "run.started"})
+            self._emit(self._event(key, "run.started"))
             result = fn(ctx)
             self._store.finish_run(key, owner, "completed")
-            self._emit({**key, "at": _now(), "type": "run.completed"})
+            self._emit(self._event(key, "run.completed"))
             return result
         except Exception as exc:
             error = _message(exc)
-            try:
+            # The lease may be lost; the run then stays "running", never reported completed.
+            with contextlib.suppress(Exception):
                 self._store.finish_run(key, owner, "failed", error)
-            except Exception:
-                pass
-            self._emit({**key, "at": _now(), "type": "run.failed", "error": error})
+            self._emit(self._event(key, "run.failed", error=error))
             raise
         finally:
-            self._heartbeat_stop.set()
-            if self._heartbeat_thread is not None:
-                self._heartbeat_thread.join(timeout=1.0)
+            stop.set()
+            heartbeat.join(timeout=1.0)
 
     def get_run(self, workflow: str, run_id: str, version: str = "0") -> dict[str, Any] | None:
         key: dict[str, str] = {
@@ -236,39 +273,27 @@ class Crukx:
         }
 
     def close(self) -> None:
-        self._heartbeat_stop.set()
-        if self._heartbeat_thread is not None:
-            self._heartbeat_thread.join(timeout=1.0)
         self._store.close()
 
     # ---- internals ----
 
-    def _renew_loop(self, key: dict[str, str], owner: str, ttl_ms: int) -> None:
-        while not self._heartbeat_stop.is_set():
-            try:
-                self._store.renew_lease(key, owner, ttl_ms)
-            except Exception:
-                pass
-            # Wait up to TTL/3, but wake early if stopped.
-            self._heartbeat_stop.wait(ttl_ms / 3000.0)
+    def _renew_loop(self, key: dict[str, str], owner: str, stop: threading.Event) -> None:
+        while not stop.wait(LEASE_TTL_MS / 3000.0):
+            with contextlib.suppress(Exception):
+                self._store.renew_lease(key, owner, LEASE_TTL_MS)
 
     def _evict(self) -> None:
-        if self._retention_days is None and self._max_size_bytes is None:
+        store = self._store
+        if self._retention_days:
+            store.purge_completed_runs_older_than(self._tenant, int(self._retention_days * _DAY_MS))
+        cap = self._max_size_bytes
+        if not cap:
             return
-        if self._retention_days is not None:
-            max_age_ms = int(self._retention_days) * 24 * 60 * 60 * 1000
-            self._store.purge_completed_runs_older_than(self._tenant, max_age_ms)
-        if self._max_size_bytes is not None:
-            while True:
-                size = self._store.used_bytes()
-                if size <= self._max_size_bytes:
-                    break
-                if not self._store.evict_oldest_completed_run(self._tenant):
-                    break
-            try:
-                self._store.compact()
-            except Exception:
-                pass
+        evicted = 0
+        while store.used_bytes() > cap and store.evict_oldest_completed_run(self._tenant):
+            evicted += 1
+        if evicted:
+            store.compact()
 
     def _step(
         self,
@@ -289,10 +314,11 @@ class Crukx:
         seen.add(name)
 
         idem_key = options.get("idempotency_key")
-        if idem_key is not None:
-            if not isinstance(idem_key, str) or idem_key == "":
-                raise InvalidArgumentError(f'step "{name}": idempotency_key must be non-empty')
-        external_dedup = bool(options.get("external_dedup", False))
+        if idem_key is not None and (not isinstance(idem_key, str) or idem_key == ""):
+            raise InvalidArgumentError(f'step "{name}": idempotency_key must be a non-empty string')
+        external_dedup = options.get("external_dedup", False)
+        if not isinstance(external_dedup, bool):
+            raise InvalidArgumentError(f'step "{name}": external_dedup must be a bool')
         declared = options.get("side_effect")
         if declared not in (None, "reuse-result", "execute-again"):
             raise InvalidArgumentError(
@@ -300,28 +326,37 @@ class Crukx:
             )
         if idem_key is not None and declared == "execute-again":
             raise InvalidArgumentError(
-                f'step "{name}": idempotency_key cannot be combined with side_effect "execute-again"'
+                f'step "{name}": idempotency_key makes the effect happen once; '
+                'it cannot be "execute-again"'
             )
         side_effect = "reuse-result" if idem_key is not None else declared
         if external_dedup and side_effect != "reuse-result":
             raise InvalidArgumentError(
-                f'step "{name}": external_dedup needs side_effect "reuse-result" or an idempotency_key'
+                f'step "{name}": external_dedup needs side_effect "reuse-result" '
+                "or an idempotency_key"
             )
-        timeout_ms = options.get("timeout_ms")
-        if timeout_ms is not None:
-            try:
-                timeout_ms = int(timeout_ms)
-            except (TypeError, ValueError):
-                raise InvalidArgumentError(f'step "{name}": timeout_ms must be an integer')
+        timeout_ms = options.get("timeout_ms") or 0
+        if (
+            isinstance(timeout_ms, bool)
+            or not isinstance(timeout_ms, (int, float))
+            or not 0 <= timeout_ms <= MAX_TIMEOUT_MS
+        ):
+            raise InvalidArgumentError(
+                f'step "{name}": timeout_ms must be between 0 and {MAX_TIMEOUT_MS}'
+            )
 
-        input_hash = sha256(
-            canonicalize({"input": options.get("input"), "version": options.get("version")})
-        )
+        input_hash = _input_hash(options.get("input"), options.get("version"))
 
         prev = self._store.get_step(key, name)
-        # Fatal-step check: a poison-pill step is never re-executed on resume.
-        if prev is not None and prev.get("status") == "failed" and prev.get("fatal"):
-            raise FatalStepError(name, prev.get("error") or "unknown")
+        # A poison-pill step is not re-executed with the same input and version: the recorded
+        # error is re-raised. Changing either (a fix) lets it execute again.
+        if (
+            prev is not None
+            and prev.get("status") == "failed"
+            and prev.get("fatal")
+            and prev.get("input_hash") == input_hash
+        ):
+            raise FatalStepError.recorded(name, prev.get("error") or "")
         if prev is not None and side_effect != "execute-again":
             if prev.get("status") == "completed" and prev.get("input_hash") == input_hash:
                 return self._reuse(key, prev, key["run_id"])
@@ -350,10 +385,7 @@ class Crukx:
                 name,
                 idem_key,
                 input_hash,
-                {
-                    "take_over": external_dedup,
-                    "is_owner_dead": lambda o: _is_owner_dead(o, self._machine),
-                },
+                {"take_over": external_dedup, "is_owner_dead": _is_owner_dead},
             )
             status = claim["status"]
             if status == "conflict":
@@ -383,106 +415,72 @@ class Crukx:
                 return self._reuse(key, rec, claim["run_id"])
 
         attempt = self._store.start_step(key, owner, name, input_hash, side_effect)
-        step_ctx = StepContext(
-            attempt,
-            _step_idempotency_key(key, name, input_hash, idem_key),
-        )
+        s = StepContext(attempt, _step_idempotency_key(key, name, input_hash, idem_key))
 
-        t0 = time.time()
-        output: str | None = None
+        t0 = time.monotonic()
         ran = False
-
-        def run_fn() -> None:
-            nonlocal ran, output
-            value = fn(step_ctx)
+        timed_out = False
+        try:
+            try:
+                value = _call(fn, s, timeout_ms)
+            except _TimedOut:
+                timed_out = True
+                s.cancelled.set()
+                raise StepTimeoutError(name, timeout_ms) from None
             ran = True
             output = canonicalize({"value": value})
-
-        try:
-            self._run_with_timeout(name, timeout_ms, run_fn)
         except Exception as exc:
-            duration_ms = int((time.time() - t0) * 1000)
+            duration_ms = round((time.monotonic() - t0) * 1000)
             error = _message(exc)
-            is_fatal = isinstance(exc, FatalStepError)
-            if not (ran and side_effect == "reuse-result"):
+            is_fatal = isinstance(exc, FatalStepError) or getattr(exc, "code", None) == "FATAL_STEP"
+            # A "reuse-result" effect happened if fn returned (its result just could not be
+            # stored), and may still happen if it timed out (fn keeps running). Leave the step
+            # "running" and its key held, so a rerun raises SideEffectUncertainError instead of
+            # repeating the effect.
+            if not ((ran or timed_out) and side_effect == "reuse-result"):
                 self._store.fail_step(
-                    key,
-                    owner,
-                    name,
-                    error,
-                    duration_ms,
-                    step_ctx.usage,
-                    idem_key,
-                    is_fatal,
+                    key, owner, name, error, duration_ms, s.usage, idem_key, is_fatal
                 )
             self._emit(
-                {
-                    **key,
-                    "at": _now(),
-                    "type": "step.failed",
-                    "step": name,
-                    "attempt": attempt,
-                    "duration_ms": duration_ms,
-                    "error": error,
-                    "usage": step_ctx.usage,
-                }
+                self._event(
+                    key,
+                    "step.failed",
+                    step=name,
+                    attempt=attempt,
+                    durationMs=duration_ms,
+                    error=error,
+                    usage=s.usage,
+                )
             )
             raise
-        duration_ms = int((time.time() - t0) * 1000)
-        assert output is not None
+        duration_ms = round((time.monotonic() - t0) * 1000)
         self._store.complete_step(
-            key, owner, name, output, sha256(output), duration_ms, step_ctx.usage, idem_key
+            key, owner, name, output, sha256(output), duration_ms, s.usage, idem_key
         )
         self._emit(
-            {
-                **key,
-                "at": _now(),
-                "type": "step.executed",
-                "step": name,
-                "attempt": attempt,
-                "duration_ms": duration_ms,
-                "usage": step_ctx.usage,
-            }
+            self._event(
+                key,
+                "step.executed",
+                step=name,
+                attempt=attempt,
+                durationMs=duration_ms,
+                usage=s.usage,
+            )
         )
-        assert output is not None
-        return json.loads(output)["value"]
-
-    def _run_with_timeout(self, name: str, timeout_ms: int | None, fn: Callable[[], None]) -> None:
-        if not timeout_ms or timeout_ms <= 0:
-            fn()
-            return
-        timer: threading.Timer | None = None
-        error_holder: list[BaseException | None] = [None]
-
-        def on_timeout() -> None:
-            error_holder[0] = StepTimeoutError(name, timeout_ms)
-
-        timer = threading.Timer(timeout_ms / 1000.0, on_timeout)
-        timer.daemon = True
-        timer.start()
-        try:
-            fn()
-        finally:
-            timer.cancel()
-        if error_holder[0] is not None:
-            raise error_holder[0]
+        return _value(output)
 
     def _reuse(self, key: dict[str, str], rec: dict[str, Any], from_run_id: str) -> Any:
         output = self._verify(rec)
         self._emit(
-            {
-                **key,
-                "at": _now(),
-                "type": "step.reused",
-                "step": rec["name"],
-                "from_run_id": from_run_id,
-                "avoided": {
-                    "duration_ms": rec.get("duration_ms"),
-                    "usage": rec.get("usage"),
-                },
-            }
+            self._event(
+                key,
+                "step.reused",
+                step=rec["name"],
+                fromRunId=from_run_id,
+                avoided={"durationMs": rec.get("duration_ms"), "usage": rec.get("usage")},
+            )
         )
-        return json.loads(output)["value"]
+        return _value(output)
 
     def _verify(self, rec: dict[str, Any]) -> str:
         output: str | None = rec.get("output")
@@ -491,30 +489,83 @@ class Crukx:
             raise IntegrityError(rec["name"])
         return output
 
+    @staticmethod
+    def _event(key: dict[str, str], type_: str, **fields: Any) -> dict[str, Any]:
+        """An event in the TypeScript SDK's shape, so both read each other's history."""
+        return {
+            "tenant": key["tenant"],
+            "workflow": key["workflow"],
+            "version": key["version"],
+            "runId": key["run_id"],
+            "at": _now(),
+            "type": type_,
+            **fields,
+        }
+
     def _emit(self, event: dict[str, Any]) -> None:
+        """Telemetry never changes a workflow's outcome: failures here are logged, not raised."""
         try:
             self._store.record_event(event)
         except Exception as exc:
-            print(f"[crukx] failed to record event: {event.get('type')}: {exc}")
+            print(f"[crukx] failed to record event {event.get('type')}: {exc}")
         try:
             if self._on_event:
                 self._on_event(event)
         except Exception as exc:
-            print(f"[crukx] onEvent handler threw: {exc}")
+            print(f"[crukx] onEvent handler raised: {exc}")
+
+
+class _TimedOut(Exception):
+    pass
+
+
+def _call(fn: Callable[[StepContext], Any], s: StepContext, timeout_ms: float) -> Any:
+    """Call fn, or raise _TimedOut after ``timeout_ms`` (0: never) while fn keeps running.
+
+    Python cannot stop a thread: fn runs in a daemon thread and its late result is discarded.
+    Check ``s.cancelled`` in long-running fns.
+    """
+    if not timeout_ms:
+        return fn(s)
+    box: dict[str, Any] = {}
+    done = threading.Event()
+    context = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            box["value"] = context.run(fn, s)
+        except BaseException as exc:  # re-raised in the caller's thread
+            box["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=run, daemon=True, name="crukx-step").start()
+    if not done.wait(timeout_ms / 1000.0):
+        raise _TimedOut()
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def _input_hash(input_: Any, version: Any) -> str:
+    """As the TS SDK: ``sha256(canonicalize({ input, version }))``, where an unset field is
+    ``undefined`` there and so left out, not written as null."""
+    wrapper = {k: v for k, v in (("input", input_), ("version", version)) if v is not None}
+    return sha256(canonicalize(wrapper))
+
+
+def _value(output: str) -> Any:
+    """The value of a stored ``{"value": ...}`` envelope. A Node step that returned nothing
+    stored ``{}`` (undefined): that is None here."""
+    return json.loads(output).get("value")
 
 
 def _step_idempotency_key(
     key: dict[str, str], name: str, input_hash: str, idem_key: str | None
 ) -> str:
+    """Same derivation as the TypeScript SDK, so both send providers the same key."""
     if idem_key is not None:
-        payload = [key["tenant"], "idempotency_key", idem_key]
+        payload = [key["tenant"], "idempotencyKey", idem_key]
     else:
-        payload = [
-            key["tenant"],
-            key["workflow"],
-            key["version"],
-            key["run_id"],
-            name,
-            input_hash,
-        ]
+        payload = [key["tenant"], key["workflow"], key["version"], key["run_id"], name, input_hash]
     return sha256(canonicalize(payload))[:32]

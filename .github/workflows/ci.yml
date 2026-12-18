@@ -52,6 +52,33 @@ jobs:
           npx crukx inspect smoke r1 | tee out.txt
           grep -q "completed s" out.txt
 
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.13"]
+    defaults:
+      run:
+        working-directory: crukx-python
+    steps:
+      - uses: actions/checkout@v4
+      # The interop tests run real Node processes against the built TypeScript SDK.
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile && pnpm --filter @crukxdev/sdk build
+        working-directory: .
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[dev]"
+      - run: ruff check src tests
+      - run: ruff format --check src tests
+      - run: mypy src
+      - run: pytest -q
+
   secrets:
     runs-on: ubuntu-latest
     steps:

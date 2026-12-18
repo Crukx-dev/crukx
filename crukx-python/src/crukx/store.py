@@ -10,13 +10,14 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
 from typing import Any, TypeVar, cast
 
-T = TypeVar("T")
-
 from .errors import CrukxError, LeaseLostError, RunInProgressError
+
+T = TypeVar("T")
 
 SCHEMA_VERSION = 3
 BUSY_MS = 5000
@@ -94,6 +95,11 @@ class Store:
             if directory:
                 os.makedirs(directory, exist_ok=True)
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        # Columns by name: positional indexes silently break when a query or schema changes.
+        self._db.row_factory = sqlite3.Row
+        # One connection is shared by every thread of this process (workflows, heartbeats):
+        # without this lock one thread's statement could land inside another's transaction.
+        self._lock = threading.RLock()
         self._db.execute(f"PRAGMA busy_timeout = {BUSY_MS}")
         self._db.execute("PRAGMA synchronous = FULL")
         self._enable_wal()
@@ -112,28 +118,46 @@ class Store:
                 time.sleep(0.01)
 
     def _migrate(self) -> None:
-        with self._db:
-            row = self._db.execute("PRAGMA user_version").fetchone()
-            current = int(row[0]) if row else 0
+        # In one write transaction, so processes opening a new file together migrate it once.
+        # (executescript would COMMIT first, so statements are run one by one.)
+        def migrate() -> None:
+            current = int(self._db.execute("PRAGMA user_version").fetchone()[0])
             if current > SCHEMA_VERSION:
-                self._db.close()
                 raise CrukxError(
                     "SCHEMA_TOO_NEW",
                     f"state db schema v{current} is newer than this SDK (v{SCHEMA_VERSION})",
                 )
             for version in range(current + 1, SCHEMA_VERSION + 1):
-                self._db.executescript(MIGRATIONS[version])
+                for statement in MIGRATIONS[version].split(";"):
+                    if statement.strip():
+                        self._db.execute(statement)
                 self._db.execute(f"PRAGMA user_version = {version}")
 
-    def _tx(self, fn: Callable[[], T]) -> T:
-        self._db.execute("BEGIN IMMEDIATE")
         try:
-            result = fn()
-            self._db.execute("COMMIT")
-            return result
+            self._tx(migrate)
         except Exception:
-            self._db.execute("ROLLBACK")
+            self._db.close()
             raise
+
+    def _tx(self, fn: Callable[[], T]) -> T:
+        """BEGIN IMMEDIATE takes the write lock first, so check-then-write is race-free."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                result = fn()
+                self._db.execute("COMMIT")
+                return result
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+
+    def _one(self, sql: str, args: tuple[Any, ...] = ()) -> Any:
+        with self._lock:
+            return self._db.execute(sql, args).fetchone()
+
+    def _all(self, sql: str, args: tuple[Any, ...] = ()) -> list[Any]:
+        with self._lock:
+            return self._db.execute(sql, args).fetchall()
 
     def _fenced(self, key: dict[str, str], owner: str, fn: Callable[[], T]) -> T:
         return self._tx(lambda: self._fenced_tx(key, owner, fn))
@@ -142,7 +166,7 @@ class Store:
         row = self._db.execute(
             f"SELECT lease_owner FROM runs WHERE {KEY_WHERE}", _key_args(key)
         ).fetchone()
-        if row is None or row[0] != owner:
+        if row is None or row["lease_owner"] != owner:
             raise LeaseLostError(key["run_id"])
         return fn()
 
@@ -168,8 +192,8 @@ class Store:
     ) -> dict[str, Any]:
         row = self._db.execute(f"SELECT * FROM runs WHERE {KEY_WHERE}", _key_args(key)).fetchone()
         if row is not None:
-            holder = row[5]
-            lease_expires = row[6]
+            holder = row["lease_owner"]
+            lease_expires = row["lease_expires"]
             if (
                 holder is not None
                 and holder != owner
@@ -198,11 +222,12 @@ class Store:
         )
 
     def renew_lease(self, key: dict[str, str], owner: str, ttl_ms: int) -> bool:
-        cur = self._db.execute(
-            f"UPDATE runs SET lease_expires = ? WHERE {KEY_WHERE} AND lease_owner = ?",
-            (_now() + ttl_ms, *_key_args(key), owner),
-        )
-        return cur.rowcount == 1
+        with self._lock:
+            cur = self._db.execute(
+                f"UPDATE runs SET lease_expires = ? WHERE {KEY_WHERE} AND lease_owner = ?",
+                (_now() + ttl_ms, *_key_args(key), owner),
+            )
+            return cur.rowcount == 1
 
     def finish_run(
         self,
@@ -224,21 +249,19 @@ class Store:
         )
 
     def get_run(self, key: dict[str, str]) -> dict[str, Any] | None:
-        row = self._db.execute(f"SELECT * FROM runs WHERE {KEY_WHERE}", _key_args(key)).fetchone()
+        row = self._one(f"SELECT * FROM runs WHERE {KEY_WHERE}", _key_args(key))
         return self._to_run(row) if row else None
 
     def get_step(self, key: dict[str, str], name: str) -> dict[str, Any] | None:
-        row = self._db.execute(
-            f"SELECT * FROM steps WHERE {KEY_WHERE} AND name = ?",
-            (*_key_args(key), name),
-        ).fetchone()
+        row = self._one(
+            f"SELECT * FROM steps WHERE {KEY_WHERE} AND name = ?", (*_key_args(key), name)
+        )
         return self._to_step(row) if row else None
 
     def list_steps(self, key: dict[str, str]) -> list[dict[str, Any]]:
-        rows = self._db.execute(
-            f"SELECT * FROM steps WHERE {KEY_WHERE} ORDER BY started_at, name",
-            _key_args(key),
-        ).fetchall()
+        rows = self._all(
+            f"SELECT * FROM steps WHERE {KEY_WHERE} ORDER BY started_at, name", _key_args(key)
+        )
         return [self._to_step(r) for r in rows]
 
     def start_step(
@@ -270,7 +293,7 @@ class Store:
                 ON CONFLICT (tenant, workflow, version, run_id, name) DO UPDATE SET
                   status = 'running', input_hash = excluded.input_hash,
                   side_effect = excluded.side_effect, output = NULL, output_hash = NULL,
-                  error = NULL, duration_ms = NULL, usage = NULL,
+                  error = NULL, duration_ms = NULL, usage = NULL, fatal = 0,
                   attempts = steps.attempts + 1, started_at = excluded.started_at,
                   finished_at = NULL
                 RETURNING attempts""",
@@ -400,6 +423,7 @@ class Store:
                     step["side_effect"],
                     step["output"],
                     step["output_hash"],
+                    step.get("duration_ms"),
                     _json(step.get("usage")),
                     step["started_at"],
                     step["finished_at"],
@@ -469,21 +493,21 @@ class Store:
                 ),
             )
             return {"status": "claimed"}
-        if row[2] != input_hash:
+        if row["input_hash"] != input_hash:
             return {"status": "conflict"}
-        row_run_id = row[6]
-        if row[3] == "completed":
+        row_run_id = row["run_id"]
+        if row["status"] == "completed":
             return self._to_completed_claim(row)
-        holder = row[4]
+        holder = row["owner"]
         run = self._db.execute(
             f"SELECT lease_owner, lease_expires FROM runs WHERE {KEY_WHERE}",
-            (row[5], row[6], row[7], row[6]),
+            (row["tenant"], row["workflow"], row["version"], row["run_id"]),
         ).fetchone()
         live = (
             run is not None
-            and run[0] == holder
-            and run[1] is not None
-            and run[1] > now
+            and run["lease_owner"] == holder
+            and run["lease_expires"] is not None
+            and run["lease_expires"] > now
             and not is_owner_dead_fn(holder)
         )
         if live:
@@ -509,26 +533,25 @@ class Store:
         return {"status": "claimed"}
 
     def record_event(self, event: dict[str, Any]) -> None:
-        self._db.execute(
-            "INSERT INTO events (tenant, workflow, version, run_id, type, at, body)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                event["tenant"],
-                event["workflow"],
-                event["version"],
-                event["run_id"],
-                event["type"],
-                event["at"],
-                json.dumps(event),
-            ),
-        )
-        self._db.commit()
+        """``event`` has the TypeScript SDK's shape (``runId``, ``durationMs``...), as stored."""
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO events (tenant, workflow, version, run_id, type, at, body)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    event["tenant"],
+                    event["workflow"],
+                    event["version"],
+                    event["runId"],
+                    event["type"],
+                    event["at"],
+                    json.dumps(event, separators=(",", ":")),
+                ),
+            )
 
     def list_events(self, key: dict[str, str]) -> list[dict[str, Any]]:
-        rows = self._db.execute(
-            f"SELECT body FROM events WHERE {KEY_WHERE} ORDER BY id", _key_args(key)
-        ).fetchall()
-        return [json.loads(r[0]) for r in rows]
+        rows = self._all(f"SELECT body FROM events WHERE {KEY_WHERE} ORDER BY id", _key_args(key))
+        return [json.loads(r["body"]) for r in rows]
 
     # ---- retention / size cap ----
 
@@ -558,7 +581,7 @@ class Store:
         row = self._db.execute(
             "SELECT tenant, workflow, version, run_id FROM runs"
             " WHERE tenant = ? AND status = 'completed'"
-            " ORDER BY updated_at ASC LIMIT 1",
+            " ORDER BY updated_at, workflow, version, run_id LIMIT 1",
             (tenant,),
         ).fetchone()
         if row is None:
@@ -567,72 +590,69 @@ class Store:
         self._db.execute(f"DELETE FROM events WHERE {KEY_WHERE}", _key_args(k))
         self._db.execute(f"DELETE FROM steps WHERE {KEY_WHERE}", _key_args(k))
         self._db.execute(f"DELETE FROM runs WHERE {KEY_WHERE}", _key_args(k))
-        self._vacuum()
         return True
 
     def used_bytes(self) -> int:
-        page_count = self._db.execute("PRAGMA page_count").fetchone()[0]
-        freelist = self._db.execute("PRAGMA freelist_count").fetchone()[0]
-        page_size = self._db.execute("PRAGMA page_size").fetchone()[0]
+        """Bytes in used pages, not file size (which a WAL file inflates)."""
+        page_count = self._one("PRAGMA page_count")[0]
+        freelist = self._one("PRAGMA freelist_count")[0]
+        page_size = self._one("PRAGMA page_size")[0]
         return cast(int, (page_count - freelist) * page_size)
 
     def compact(self) -> None:
-        try:
-            self._db.execute("VACUUM")
-            self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.OperationalError:
-            pass
-
-    def _vacuum(self) -> None:
-        try:
-            self._db.execute("VACUUM")
-        except sqlite3.OperationalError:
-            pass
+        """VACUUM, then truncate the WAL. Skipped if another connection is busy."""
+        with self._lock:
+            try:
+                self._db.execute("VACUUM")
+                self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
 
     def close(self) -> None:
-        self._db.close()
+        with self._lock:
+            self._db.close()
 
     # ---- helpers ----
 
-    def _to_run(self, row: tuple[Any, ...]) -> dict[str, Any]:
+    def _to_run(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
-            "tenant": row[0],
-            "workflow": row[1],
-            "version": row[2],
-            "run_id": row[3],
-            "status": row[4],
-            "lease_owner": row[5],
-            "lease_expires": row[6],
-            "created_at": row[7],
-            "updated_at": row[8],
-            "error": row[9],
+            "tenant": row["tenant"],
+            "workflow": row["workflow"],
+            "version": row["version"],
+            "run_id": row["run_id"],
+            "status": row["status"],
+            "lease_owner": row["lease_owner"],
+            "lease_expires": row["lease_expires"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "error": row["error"],
         }
 
-    def _to_step(self, row: tuple[Any, ...]) -> dict[str, Any]:
+    def _to_step(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
-            "name": row[4],
-            "status": row[5],
-            "input_hash": row[6],
-            "side_effect": row[7],
-            "output": row[8],
-            "output_hash": row[9],
-            "error": row[10],
-            "attempts": row[11],
-            "duration_ms": row[12],
-            "usage": _parse_json(row[13]),
-            "started_at": row[14],
-            "finished_at": row[15],
-            "fatal": bool(row[16]) if row[16] is not None else False,
+            "name": row["name"],
+            "status": row["status"],
+            "input_hash": row["input_hash"],
+            "side_effect": row["side_effect"],
+            "output": row["output"],
+            "output_hash": row["output_hash"],
+            "error": row["error"],
+            "attempts": row["attempts"],
+            "duration_ms": row["duration_ms"],
+            "usage": _parse_json(row["usage"]),
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "fatal": bool(row["fatal"]),
         }
 
-    def _to_completed_claim(self, row: tuple[Any, ...]) -> dict[str, Any]:
+    def _to_completed_claim(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
             "status": "completed",
-            "run_id": row[6],
-            "output": row[10],
-            "output_hash": row[11],
-            "duration_ms": row[12],
-            "usage": _parse_json(row[13]),
-            "started_at": row[14],
-            "finished_at": row[15],
+            "run_id": row["run_id"],
+            "output": row["output"],
+            "output_hash": row["output_hash"],
+            "duration_ms": row["duration_ms"],
+            "usage": _parse_json(row["usage"]),
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
         }
