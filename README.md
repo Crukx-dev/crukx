@@ -117,6 +117,19 @@ const charge = await ctx.step(
 Keys are kept as long as the state database; delete old rows of `idempotency_keys`
 (`crukx_idempotency_keys` on Postgres) to forget them.
 
+## Failures, timeouts and retention
+
+- **Poison pills.** Throw `new FatalStepError("step", cause)` for a failure that will not go
+  away on retry (bad config, missing resource). Resume re-throws it instead of calling fn
+  again, until you change the step's `input` or `version`. Any other error is retried on resume.
+- **Hung steps.** `{ timeoutMs: 30_000 }` fails a step that does not settle in time with
+  `StepTimeoutError`, and aborts `s.signal`, so pass `s.signal` to `fetch` and SDK calls. A timed-out
+  `"reuse-result"` side effect may still complete, so it is never silently repeated.
+- **Retention.** `new Crukx({ retentionDays: 30, maxSizeBytes: 500_000_000 })` deletes this
+  tenant's completed runs older than 30 days and, on SQLite, the oldest ones while the state
+  database holds more than ~500 MB. Running and failed runs and idempotency keys are kept. A
+  deleted run is forgotten: rerunning its runId executes everything again.
+
 ## With the AI SDK
 
 ```ts

@@ -47,7 +47,7 @@ export async function generateTextStep<O extends { model: unknown }>(
   name: string,
   generateText: (options: O) => PromiseLike<TextResult>,
   options: O,
-  step: { version?: string } = {},
+  step: { version?: string; timeoutMs?: number } = {},
 ): Promise<GenerateTextStepResult> {
   const { provider, modelId } = identify(options.model);
   const input: Record<string, unknown> = {};
@@ -58,7 +58,12 @@ export async function generateTextStep<O extends { model: unknown }>(
   input.model = { provider, modelId };
 
   return ctx.step(name, { ...step, input }, async (s) => {
-    const r = await generateText(options);
+    // The step's signal is aborted on `timeoutMs`, so a timed-out call is cancelled.
+    const own = (options as { abortSignal?: AbortSignal }).abortSignal;
+    const r = await generateText({
+      ...options,
+      abortSignal: own ? AbortSignal.any([own, s.signal]) : s.signal,
+    });
     // totalUsage covers every model call of the generation where the SDK version has it.
     const { inputTokens, outputTokens } = r.totalUsage ?? r.usage;
     const usage = {

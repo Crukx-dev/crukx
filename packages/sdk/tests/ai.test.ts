@@ -139,4 +139,28 @@ describe("generateTextStep", () => {
     });
     await expect(run({})).rejects.toThrow(InvalidArgumentError);
   });
+
+  it("cancels the model call when the step times out", async () => {
+    const crukx = new Crukx({ dbPath: ":memory:" });
+    const mine = new AbortController();
+    let seen: AbortSignal | undefined;
+    const hang = (o: { model: unknown; abortSignal?: AbortSignal }) => {
+      seen = o.abortSignal;
+      return new Promise<never>(() => {});
+    };
+    await expect(
+      crukx.workflow("wf", { runId: "r" }, (ctx) =>
+        generateTextStep(
+          ctx,
+          "slow",
+          hang,
+          { model: "m", abortSignal: mine.signal },
+          { timeoutMs: 20 },
+        ),
+      ),
+    ).rejects.toThrow("did not complete within 20 ms");
+    expect(seen?.aborted).toBe(true);
+    // The caller's own signal still cancels it too, and is not aborted by Crukx.
+    expect(mine.signal.aborted).toBe(false);
+  });
 });

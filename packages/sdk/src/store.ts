@@ -45,6 +45,8 @@ export interface StepRecord {
   usage: Usage | null;
   startedAt: number;
   finishedAt: number | null;
+  /** The step failed fatally (poison pill); resume must not re-execute it. */
+  fatal: boolean;
 }
 
 export type CrukxEvent = RunKey & {
@@ -148,6 +150,7 @@ export interface Store {
     durationMs: number,
     usage: Usage | null,
     idempotencyKey?: string,
+    fatal?: boolean,
   ): Promise<void>;
   /**
    * Optional: needed only for steps that set `idempotencyKey`. Atomically claim a
@@ -166,10 +169,28 @@ export interface Store {
   copyStep(key: RunKey, owner: string, step: StepRecord): Promise<void>;
   recordEvent(event: CrukxEvent): Promise<void>;
   listEvents(key: RunKey): Promise<CrukxEvent[]>;
+  /**
+   * Optional retention support. Delete this tenant's completed runs (and their steps and
+   * events) last updated more than `maxAgeMs` ago, by the store's clock. Never touches
+   * running or failed runs, and never the idempotency key ledger. Returns the number deleted.
+   */
+  purgeCompletedRunsOlderThan?(
+    tenant: string,
+    maxAgeMs: number,
+  ): Promise<number>;
+  /**
+   * Optional size-cap support. Delete this tenant's least recently updated completed run, with
+   * its steps and events. Returns false when the tenant has no completed run.
+   */
+  evictOldestCompletedRun?(tenant: string): Promise<boolean>;
+  /** Optional size-cap support: bytes the stored data occupies, excluding free pages. */
+  usedBytes?(): Promise<number>;
+  /** Optional: give space freed by deletes back to the file system. Best-effort. */
+  compact?(): Promise<void>;
   close(): void;
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 /** How long to wait for another process's lock. */
 const BUSY_MS = 5000;
 
@@ -212,6 +233,9 @@ const MIGRATIONS: Record<number, string> = {
       PRIMARY KEY (tenant, key),
       CHECK (status <> 'completed' OR (output IS NOT NULL AND output_hash IS NOT NULL))
     );
+  `,
+  3: `
+    ALTER TABLE steps ADD COLUMN fatal INTEGER NOT NULL DEFAULT 0;
   `,
 };
 
@@ -417,7 +441,7 @@ export class SqliteStore implements Store {
            ON CONFLICT (tenant, workflow, version, run_id, name) DO UPDATE SET
              status = 'running', input_hash = excluded.input_hash, side_effect = excluded.side_effect,
              output = NULL, output_hash = NULL, error = NULL, duration_ms = NULL, usage = NULL,
-             attempts = steps.attempts + 1, started_at = excluded.started_at, finished_at = NULL
+             fatal = 0, attempts = steps.attempts + 1, started_at = excluded.started_at, finished_at = NULL
            RETURNING attempts`,
         )
         .get(...k(key), name, inputHash, sideEffect, Date.now()) as {
@@ -483,6 +507,7 @@ export class SqliteStore implements Store {
     durationMs: number,
     usage: Usage | null,
     idempotencyKey?: string,
+    fatal = false,
   ) {
     this.#fenced(key, owner, () => {
       if (idempotencyKey !== undefined) {
@@ -494,7 +519,7 @@ export class SqliteStore implements Store {
       }
       this.#db
         .prepare(
-          `UPDATE steps SET status = 'failed', error = ?, duration_ms = ?, usage = ?, finished_at = ?
+          `UPDATE steps SET status = 'failed', error = ?, duration_ms = ?, usage = ?, finished_at = ?, fatal = ?
            WHERE ${KEY_WHERE} AND name = ? AND status = 'running'`,
         )
         .run(
@@ -502,6 +527,7 @@ export class SqliteStore implements Store {
           durationMs,
           usage && JSON.stringify(usage),
           Date.now(),
+          fatal ? 1 : 0,
           ...k(key),
           name,
         );
@@ -618,6 +644,64 @@ export class SqliteStore implements Store {
     ).map((r) => JSON.parse(r.body) as CrukxEvent);
   }
 
+  async purgeCompletedRunsOlderThan(tenant: string, maxAgeMs: number) {
+    const cutoff = Date.now() - maxAgeMs;
+    return this.#tx(() => {
+      const rows = this.#db
+        .prepare(
+          `SELECT tenant, workflow, version, run_id FROM runs
+           WHERE tenant = ? AND status = 'completed' AND updated_at < ?`,
+        )
+        .all(tenant, cutoff) as Row[];
+      for (const row of rows) this.#deleteRun(row);
+      return rows.length;
+    });
+  }
+
+  async evictOldestCompletedRun(tenant: string) {
+    return this.#tx(() => {
+      const row = this.#db
+        .prepare(
+          `SELECT tenant, workflow, version, run_id FROM runs
+           WHERE tenant = ? AND status = 'completed'
+           ORDER BY updated_at, workflow, version, run_id LIMIT 1`,
+        )
+        .get(tenant) as Row | undefined;
+      if (!row) return false;
+      this.#deleteRun(row);
+      return true;
+    });
+  }
+
+  /**
+   * Pages in use, not file size: deleted rows only free pages inside the file, and in WAL mode
+   * the -wal file can grow while data shrinks, so file sizes cannot tell when to stop evicting.
+   */
+  async usedBytes() {
+    const one = (pragma: string) =>
+      Number(
+        Object.values(this.#db.prepare(`PRAGMA ${pragma}`).get() ?? {})[0],
+      );
+    return (one("page_count") - one("freelist_count")) * one("page_size");
+  }
+
+  /** VACUUM, then truncate the WAL, so freed pages leave the disk. Skipped if another connection is busy. */
+  async compact() {
+    try {
+      this.#db.exec("VACUUM");
+      this.#db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {
+      // Another connection holds a transaction; the space is reused by later writes anyway.
+    }
+  }
+
+  /** Inside a transaction: delete one run with its steps and events. */
+  #deleteRun(row: Row) {
+    const key = [row.tenant, row.workflow, row.version, row.run_id] as string[];
+    for (const table of ["events", "steps", "runs"])
+      this.#db.prepare(`DELETE FROM ${table} WHERE ${KEY_WHERE}`).run(...key);
+  }
+
   close() {
     this.#db.close();
   }
@@ -655,6 +739,7 @@ export function toStep(r: Row): StepRecord {
     usage: r.usage ? (JSON.parse(r.usage as string) as Usage) : null,
     startedAt: Number(r.started_at),
     finishedAt: num(r.finished_at),
+    fatal: Boolean(Number(r.fatal ?? 0)),
   };
 }
 

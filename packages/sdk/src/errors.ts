@@ -100,3 +100,50 @@ export class InvalidArgumentError extends CrukxError {
     super("INVALID_ARGUMENT", message);
   }
 }
+
+/**
+ * The step failed for a reason that will not change on retry (a poison pill: bad
+ * configuration, missing permanent resource, unrecoverable data). The step is marked
+ * fatally failed, and resume will NOT re-execute it: instead the recorded error is
+ * re-thrown so the workflow fails fast rather than blindly repeating a doomed step.
+ * Wrap the original error: `throw new FatalStepError("charge", cause)`.
+ */
+export class FatalStepError extends CrukxError {
+  readonly step: string;
+  readonly reason: unknown;
+  constructor(step: string, reason: unknown) {
+    const reasonMessage =
+      reason instanceof Error ? reason.message : String(reason);
+    super("FATAL_STEP", `step "${step}" failed fatally: ${reasonMessage}`);
+    this.step = step;
+    this.reason = reason;
+  }
+
+  /** The error re-thrown on resume, rebuilt from the recorded message. */
+  static recorded(step: string, error: string): FatalStepError {
+    const prefix = `step "${step}" failed fatally: `;
+    const reason = error.replace(/^FatalStepError: /, "");
+    return new FatalStepError(
+      step,
+      reason.startsWith(prefix) ? reason.slice(prefix.length) : reason,
+    );
+  }
+}
+
+/**
+ * The step did not complete within its per-step `timeoutMs`. The step is marked
+ * failed automatically so resume can proceed past it instead of being blocked
+ * forever on a hung step. A timed-out step is re-executable on resume like any
+ * other failed step (the timeout applies fresh to each attempt).
+ */
+export class StepTimeoutError extends CrukxError {
+  constructor(
+    readonly step: string,
+    readonly timeoutMs: number,
+  ) {
+    super(
+      "STEP_TIMEOUT",
+      `step "${step}" did not complete within ${timeoutMs} ms`,
+    );
+  }
+}
