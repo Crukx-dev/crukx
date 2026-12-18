@@ -29,6 +29,10 @@
     "./pg": {
       "types": "./dist/pg.d.ts",
       "default": "./dist/pg.js"
+    },
+    "./gateway": {
+      "types": "./dist/gateway.d.ts",
+      "default": "./dist/gateway.js"
     }
   },
   "files": ["dist", "README.md"],

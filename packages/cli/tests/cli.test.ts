@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -117,5 +118,54 @@ describe("crukx inspect", () => {
   it("help", () => {
     expect(crukx(project(), "help").out).toContain("crukx init");
     expect(crukx(project(), "bogus").code).toBe(1);
+  });
+});
+
+describe("crukx serve", () => {
+  it("refuses a public address without a token, and bad flags", () => {
+    const dir = project();
+    const open = crukx(dir, "serve", "--host", "0.0.0.0");
+    expect(open.code).toBe(1);
+    expect(open.err).toContain("CRUKX_GATEWAY_TOKEN");
+    expect(crukx(dir, "serve", "--port", "nope").code).toBe(1);
+    expect(crukx(dir, "serve", "extra").code).toBe(1);
+  });
+
+  it("serves a run, and on SIGTERM releases it as a crash would", async () => {
+    const dir = project();
+    const child = spawn(process.execPath, [bin, "serve", "--port", "0"], {
+      cwd: dir,
+    });
+    const [line] = (await once(child.stdout, "data")) as [Buffer];
+    const base = /http:\S+/.exec(line.toString())?.[0];
+    const post = async (path: string, body: unknown) =>
+      (await fetch(`${base}${path}`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      }).then((r) => r.json())) as Record<string, unknown>;
+    const s = await post("/v1/sessions", { workflow: "wf", runId: "r1" });
+    const id = s.sessionId as string;
+    expect(await post(`/v1/sessions/${id}/steps`, { name: "a" })).toMatchObject(
+      {
+        status: "execute",
+      },
+    );
+    await post(`/v1/sessions/${id}/steps/complete`, { name: "a", value: 7 });
+    await post(`/v1/sessions/${id}/steps`, {
+      name: "send",
+      sideEffect: "reuse-result",
+    });
+    child.kill("SIGTERM");
+    expect((await once(child, "exit"))[0]).toBe(0);
+
+    const c = new Crukx({ dbPath: join(dir, ".crukx", "state.db") });
+    const err = await c
+      .workflow("wf", { runId: "r1" }, async (ctx) => {
+        expect(await ctx.step("a", {}, () => 0)).toBe(7);
+        return ctx.step("send", { sideEffect: "reuse-result" }, () => 1);
+      })
+      .catch((e) => e);
+    expect(err.code).toBe("SIDE_EFFECT_UNCERTAIN");
+    c.close();
   });
 });

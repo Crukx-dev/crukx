@@ -16,12 +16,16 @@ Usage:
   crukx init [--no-install]          set up @crukxdev/sdk in the current project
   crukx inspect <workflow> <runId> [--version v] [--tenant t] [--db path]
                                      show a run's steps and status
+  crukx serve [--port 8787] [--host 127.0.0.1] [--tenant t] [--db path]
+                                     HTTP gateway for other languages (docs/gateway.md);
+                                     token from $CRUKX_GATEWAY_TOKEN
   crukx help`;
 
 async function main(argv: string[], cwd = process.cwd()): Promise<number> {
   const [cmd, ...rest] = argv;
   if (cmd === "init") return init(cwd, !rest.includes("--no-install"));
   if (cmd === "inspect") return inspect(rest, cwd);
+  if (cmd === "serve") return serve(rest, cwd);
   console.log(HELP);
   return cmd === undefined || cmd === "help" || cmd === "--help" ? 0 : 1;
 }
@@ -157,6 +161,46 @@ async function inspect(args: string[], cwd: string): Promise<number> {
   } finally {
     crukx.close();
   }
+}
+
+async function serve(args: string[], cwd: string): Promise<number> {
+  const flag = (name: string) => {
+    const i = args.indexOf(name);
+    return i === -1 ? undefined : args.splice(i, 2)[1];
+  };
+  const port = Number(flag("--port") ?? process.env.PORT ?? 8787);
+  const host = flag("--host") ?? "127.0.0.1";
+  const tenant = flag("--tenant") ?? process.env.CRUKX_TENANT;
+  const dbPath =
+    flag("--db") ?? process.env.CRUKX_DB ?? join(cwd, ".crukx", "state.db");
+  const token = process.env.CRUKX_GATEWAY_TOKEN || undefined;
+  if (args.length > 0 || !Number.isInteger(port) || port < 0 || port > 65535) {
+    console.error(
+      "usage: crukx serve [--port 8787] [--host 127.0.0.1] [--tenant t] [--db path]",
+    );
+    return 1;
+  }
+  const loopback = ["127.0.0.1", "::1", "localhost"].includes(host);
+  if (!loopback && !token) {
+    console.error(
+      `Refusing to serve on ${host} without a token: set CRUKX_GATEWAY_TOKEN.`,
+    );
+    return 1;
+  }
+  if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
+  const { createGateway } = await import("@crukxdev/sdk/gateway");
+  const gateway = createGateway({ dbPath, tenant, token });
+  const addr = await gateway.listen(port, host);
+  console.log(
+    `crukx gateway on http://${host.includes(":") ? `[${host}]` : host}:${addr.port} (${dbPath})`,
+  );
+  await new Promise<void>((resolve) => {
+    for (const signal of ["SIGINT", "SIGTERM"] as const)
+      process.once(signal, () => resolve());
+  });
+  // Open sessions are abandoned as a crash would: their in-flight effects are not repeated.
+  await gateway.close();
+  return 0;
 }
 
 // Bin entry: always runs (invoked via node_modules/.bin symlinks, so no main-module check).
