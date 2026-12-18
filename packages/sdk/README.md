@@ -1,6 +1,7 @@
 # Crukx — build more, don't start over
 
-**Developer preview.** Durable AI workflows for TypeScript: every completed step is recorded, so
+**Developer preview.** Durable AI workflows for TypeScript and Python, and any language over
+HTTP: every completed step is recorded, so
 a crash, timeout or failed step never makes you pay for finished work again.
 
 ```bash
@@ -176,10 +177,21 @@ To keep state elsewhere, implement the `Store` interface; see
 
 ## Other languages: Python and the HTTP gateway
 
-`crukx-python/` is a Python client with the same engine and state format (a run started in
-Node resumes in Python, and back). For Go, Rust or anything else, `npx crukx serve` runs an
-HTTP gateway (`@crukxdev/sdk/gateway`) that gives the same durable-step semantics over JSON,
-by running this engine: see [docs/gateway.md](https://github.com/Crukx-dev/crukx/blob/main/docs/gateway.md).
+**Python.** [`crukx-python/`](https://github.com/Crukx-dev/crukx/tree/main/crukx-python) is a Python client (3.11+, no dependencies) with the same engine
+and state format: a run started in Node resumes in Python, and back. Not on PyPI yet; install
+it from a checkout with `pip install -e crukx-python`.
+
+```python
+from crukx import Crukx
+
+c = Crukx()
+c.workflow("report", {"runId": "report-42"}, lambda ctx: ctx.step(
+    "research", {"input": {"topic": topic}}, lambda s: call_model(topic)))
+```
+
+**Go, Rust, anything else.** `npx crukx serve` runs an HTTP gateway (`@crukxdev/sdk/gateway`)
+with the same durable-step semantics over JSON. It runs this engine rather than reimplementing
+it, so runs move freely between HTTP, Node and Python: see [docs/gateway.md](https://github.com/Crukx-dev/crukx/blob/main/docs/gateway.md).
 
 ## Observe
 
@@ -206,9 +218,10 @@ when not to, and the rules above.
 | Path | |
 |---|---|
 | `packages/sdk` | `@crukxdev/sdk` |
-| `packages/cli` | `crukx` CLI (`init`, `inspect`) |
+| `packages/cli` | `crukx` CLI (`init`, `inspect`, `serve`) |
+| `crukx-python` | Python client |
 | `skills/crukx` | Agent skill |
-| `docs/` | Contract, audit notes |
+| `docs/` | Contract, HTTP gateway protocol, audit notes |
 
 ```bash
 pnpm install && pnpm lint && pnpm typecheck && pnpm test
