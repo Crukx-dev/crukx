@@ -104,6 +104,44 @@ const crukx = new Crukx({ store, tenant: "acme" });
 ```
 
 Because Postgres is shared storage, it is what you use for multi-machine and serverless deployments: many `Crukx` instances on different machines point at the same database, lease runs, and resume each other's work. Postgres cannot measure its own stored size, so `maxSizeBytes` is a `SqliteStore`-only option; `retentionDays` works with any store that implements `purgeCompletedRunsOlderThan`.
+## Pluggable storage
+
+`Store` is the public storage boundary. `Crukx` depends only on the `Store` interface — never on `SqliteStore` or `PostgresStore` internals — so teams can swap in DynamoDB, ClickHouse, an existing operational DB, or any other backend by implementing `Store` and passing it as the `store` option:
+
+```ts
+const crukx = new Crukx({ store: myDynamoDBStore, tenant: "acme" });
+```
+
+### Store contract
+
+Every method is fenced on the run lease `owner`: a write that does not match the current lease holder throws `LeaseLostError`, so an execution that lost its lease can never record results.
+
+Required methods:
+
+- `acquireRun(key, owner, ttlMs, isOwnerDead)` — take the run's lease, creating the run if new; throw `RunInProgressError` if a live owner holds it.
+- `renewLease(key, owner, ttlMs)` — extend the lease; `false` if the lease was already lost.
+- `finishRun(key, owner, status, error?)` — mark the run completed or failed and release the lease.
+- `getRun(key)`, `getStep(key, name)`, `listSteps(key)` — reads.
+- `startStep(key, owner, name, inputHash, sideEffect)` — mark a step running; returns the attempt number.
+- `completeStep(key, owner, name, output, outputHash, durationMs, usage, idempotencyKey?)` — atomically record a completed step.
+- `failStep(key, owner, name, error, durationMs, usage, idempotencyKey?, fatal?)` — record a failed step; `fatal` marks a poison-pill step that resume must not re-execute.
+- `copyStep(key, owner, step)` — copy a completed step into this run (forkFrom).
+- `recordEvent(event)`, `listEvents(key)` — telemetry.
+- `close()` — release resources.
+
+Optional methods (only implement what you need):
+
+- `claimIdempotencyKey(...)` — required only if steps use `idempotencyKey`; otherwise Crukx refuses those steps with `InvalidArgumentError`.
+- `purgeCompletedRunsOlderThan(tenant, maxAgeMs)`, `evictOldestCompletedRun(tenant)`, `usedBytes()`, `compact()` — required only if `retentionDays` or `maxSizeBytes` are used.
+
+The step contract: a completed step's `output` and `outputHash` must match (`sha256(output) === outputHash`); `IntegrityError` otherwise. Failed or interrupted steps are never recorded as completed.
+
+### What a custom store must guarantee
+
+- One live execution per run key (lease).
+- Writes atomic per step: status, output and hash commit together.
+- A step's result is returned byte-identical on first execution and on reuse.
+- Never silently replay a side effect or report failed work as successful.
 
 ## Events
 
@@ -113,6 +151,7 @@ Errors added with idempotency keys: `IdempotencyConflictError` (`IDEMPOTENCY_CON
 
 ## Changelog
 
+- 2026-12-18: pluggable storage. `Store` is documented as the public storage boundary; `Crukx` depends only on it, so teams can swap in DynamoDB, ClickHouse, or an existing DB by implementing `Store`. `tests/custom-store.test.ts` proves a custom in-memory store plugs into `Crukx` end to end (run, resume, step reuse, failure). Additive: no API or schema change.
 - 2026-12-18: documented Postgres adapter. `postgresStore(connectionString, { max? })` builds a `PostgresStore` backed by a `pg` connection pool from a Postgres connection string (`pg` loaded lazily; the core SDK stays dependency-free). Run `store.migrate()` once per deploy; `store.close()` ends the pool. `PostgresStore` keeps its existing behavior: schema migrations, lease-fenced single-statement writes, database-clock leases. Additive: no schema change.
 - 2026-12-18: per-step `timeoutMs` (0 to 2147483647; 0 or undefined: none) and `s.signal`. When fn does not settle in time, `s.signal` is aborted and the step throws `StepTimeoutError` (`STEP_TIMEOUT`), so the run fails and can be resumed instead of hanging with a live lease. fn cannot be stopped; pass `s.signal` to what it awaits (`generateTextStep` does, and takes `timeoutMs`). A timed-out step is marked failed and executes again on resume, with a fresh timeout, except a `"reuse-result"` side effect: it may still complete, so it stays `running` and keeps its idempotency key (rule 8 applies: `SideEffectUncertainError`, or re-execution with `externalDedup`). Additive: no schema change.
 - 2026-12-18: explicit error taxonomy. A step that throws `FatalStepError` (`FATAL_STEP`; also any error whose `code` is `"FATAL_STEP"`) is recorded as failed with `fatal`. While its input hash (input and step version) is unchanged, resume re-throws the recorded `FatalStepError` with its original message and does not call fn; changing either executes it again. Other failures are retryable and executed again on resume, as before. `steps`/`crukx_steps` gain a `fatal` column (storage schema v3). **Migration:** SQLite state files upgrade in place on first open; on Postgres run `store.migrate()` before deploying.
