@@ -7,6 +7,7 @@ import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   Crukx,
+  FatalStepError,
   IdempotencyConflictError,
   IdempotencyKeyInUseError,
   IntegrityError,
@@ -336,6 +337,65 @@ describe("PostgresStore idempotency keys", () => {
         takeOver: false,
       }),
     ).rejects.toThrow(LeaseLostError);
+  });
+});
+
+describe("PostgresStore retention and fatal errors", () => {
+  const done = (c: Crukx, runId: string) =>
+    c.workflow("wf", { runId }, (ctx) => ctx.step("s", {}, async () => runId));
+
+  it("purges and evicts only the tenant's completed runs, with their steps and events", async () => {
+    const a = new Crukx({ store, tenant: "A" });
+    const b = new Crukx({ store, tenant: "B" });
+    for (const id of ["a1", "a2", "a3"]) await done(a, id);
+    await done(b, "b1");
+    await sql(
+      "UPDATE crukx_runs SET updated_at = 0 WHERE run_id IN ('a1', 'b1')",
+    );
+    await sql("UPDATE crukx_runs SET updated_at = 1 WHERE run_id = 'a2'");
+    expect(await store.purgeCompletedRunsOlderThan("A", 60_000)).toBe(2);
+    expect(await a.getRun("wf", "a1")).toBeUndefined();
+    expect(await b.getRun("wf", "b1")).toBeDefined();
+    expect(await store.evictOldestCompletedRun("A")).toBe(true);
+    expect(await store.evictOldestCompletedRun("A")).toBe(false);
+    expect((await b.getRun("wf", "b1"))?.steps).toHaveLength(1);
+    const [left] = (await sql(
+      "SELECT (SELECT count(*) FROM crukx_steps WHERE tenant = 'A') AS steps, (SELECT count(*) FROM crukx_events WHERE tenant = 'A') AS events",
+    ).then((r) => (Array.isArray(r) ? r : r.rows))) as {
+      steps: unknown;
+      events: unknown;
+    }[];
+    expect([Number(left?.steps), Number(left?.events)]).toEqual([0, 0]);
+  });
+
+  it("never deletes a running run, and refuses a size cap it cannot measure", async () => {
+    const a = new Crukx({ store, tenant: "A", retentionDays: 1 });
+    await store.acquireRun({ ...key, tenant: "A", runId: "live" }, "o", 30_000);
+    await sql("UPDATE crukx_runs SET updated_at = 0");
+    await done(a, "x");
+    expect(await a.getRun("wf", "live")).toBeDefined();
+    expect(() => new Crukx({ store, maxSizeBytes: 1_000 })).toThrow(
+      "cannot measure its size",
+    );
+  });
+
+  it("records a fatal failure and re-executes once the step version changes", async () => {
+    let n = 0;
+    const wf = (version: string) =>
+      crukx.workflow("wf", { runId: "r" }, (ctx) =>
+        ctx.step("a", { version }, async () => {
+          n++;
+          if (version === "1") throw new FatalStepError("a", "bad config");
+          return "ok";
+        }),
+      );
+    await expect(wf("1")).rejects.toThrow(FatalStepError);
+    await expect(wf("1")).rejects.toThrow(
+      'step "a" failed fatally: bad config',
+    );
+    expect(n).toBe(1);
+    expect(await wf("2")).toBe("ok");
+    expect((await crukx.getRun("wf", "r"))?.steps[0]?.fatal).toBe(false);
   });
 });
 

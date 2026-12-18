@@ -11,6 +11,8 @@ const crukx = new Crukx({
   dbPath?: string,          // default: $CRUKX_DB or ./.crukx/state.db; ":memory:" allowed
   tenant?: string,          // default: "default"; part of every key
   onEvent?: (e: CrukxEvent) => void,
+  retentionDays?: number,   // delete completed runs older than this; 0/undefined: off
+  maxSizeBytes?: number,    // SqliteStore: evict oldest completed runs above this; 0/undefined: off
 });
 
 const result = await crukx.workflow(
@@ -20,8 +22,8 @@ const result = await crukx.workflow(
     const research = await ctx.step(
       "research",
       { input: { topic: "World models" }, version?: "1", sideEffect?: "reuse-result" | "execute-again",
-        idempotencyKey?: "charge:order-1", externalDedup?: boolean },
-      async (s) => {           // s: { attempt, idempotencyKey, reportUsage(u) }
+        idempotencyKey?: "charge:order-1", externalDedup?: boolean, timeoutMs?: 30_000 },
+      async (s) => {           // s: { attempt, idempotencyKey, signal, reportUsage(u) }
         return researchAgent.run();
       },
     );
@@ -49,6 +51,7 @@ On a rerun of the same run key, for each `ctx.step`:
 4. Stored `failed` or never started → executed.
 5. Stored `running` (process died mid-step) → re-executed, **unless** the step declares a side effect with `reuse-result`, which throws `SideEffectUncertainError`: Crukx cannot know whether the effect happened.
 6. `sideEffect: "execute-again"` → always executed.
+6a. Stored `failed` with `fatal` (fn threw `FatalStepError`) and the same input hash → the recorded `FatalStepError` is re-thrown; fn not called. Checked before rules 1–6.
 7. `forkFrom` — a step missing from this run reuses the named run's completed step if the input hash matches. Side-effect steps are never forked.
 8. A `"reuse-result"` step whose fn returned but whose result is not plain JSON stays `running`: its effect happened, so a rerun raises `SideEffectUncertainError` rather than repeating it.
 9. `externalDedup: true` (needs `sideEffect: "reuse-result"` or `idempotencyKey`) declares that fn passes `s.idempotencyKey` to an API that deduplicates by it. Rules 5 and 8 then execute the step again, with the same `s.idempotencyKey`, instead of raising `SideEffectUncertainError`.
@@ -92,9 +95,9 @@ Errors added with idempotency keys: `IdempotencyConflictError` (`IDEMPOTENCY_CON
 
 ## Changelog
 
-- 2026-12-18: per-step `timeoutMs`. `StepOptions` gains an optional `timeoutMs`; a step whose fn does not settle within it is marked failed with `StepTimeoutError` so resume can proceed past a hung step instead of being blocked forever. A timed-out step is re-executable on resume (the timeout applies fresh to each attempt). Additive: no schema change, no migration needed. `StepTimeoutError` is exported from `@crukxdev/sdk`.
-- 2026-12-18: explicit error taxonomy. Steps can throw `FatalStepError` to mark a failure as a poison pill that must not be retried on resume. `steps`/`crukx_steps` gains a `fatal` column (storage schema v3). **Migration:** SQLite state files upgrade in place on first open (`user_version` 2 → 3); on Postgres run `store.migrate()` before deploying. A fatally failed step is never re-executed: resume re-throws the recorded `FatalStepError` so the workflow fails fast instead of repeating a doomed step. Non-fatal failures keep the existing retry-on-resume behaviour.
-- 2026-12-18: configurable retention and max-size cap. `CrukxOptions` gains optional `retentionDays` (purge completed runs older than N days) and `maxSizeBytes` (evict oldest completed runs until `.crukx/` is under the cap). Both run on every workflow start and never touch running runs. `Store` gains `purgeCompletedRunsOlderThan`, `directorySize` and `evictOldestCompletedRun`. Additive: no schema change, no migration needed; steps without the options behave as before.
+- 2026-12-18: per-step `timeoutMs` (0 to 2147483647; 0 or undefined: none) and `s.signal`. When fn does not settle in time, `s.signal` is aborted and the step throws `StepTimeoutError` (`STEP_TIMEOUT`), so the run fails and can be resumed instead of hanging with a live lease. fn cannot be stopped; pass `s.signal` to what it awaits (`generateTextStep` does, and takes `timeoutMs`). A timed-out step is marked failed and executes again on resume, with a fresh timeout, except a `"reuse-result"` side effect: it may still complete, so it stays `running` and keeps its idempotency key (rule 8 applies: `SideEffectUncertainError`, or re-execution with `externalDedup`). Additive: no schema change.
+- 2026-12-18: explicit error taxonomy. A step that throws `FatalStepError` (`FATAL_STEP`; also any error whose `code` is `"FATAL_STEP"`) is recorded as failed with `fatal`. While its input hash (input and step version) is unchanged, resume re-throws the recorded `FatalStepError` with its original message and does not call fn; changing either executes it again. Other failures are retryable and executed again on resume, as before. `steps`/`crukx_steps` gain a `fatal` column (storage schema v3). **Migration:** SQLite state files upgrade in place on first open; on Postgres run `store.migrate()` before deploying.
+- 2026-12-18: retention. `CrukxOptions.retentionDays` deletes the tenant's completed runs (with steps and events) last updated more than N days ago; `maxSizeBytes` (SqliteStore only) deletes the tenant's least recently updated completed runs while the database's used bytes exceed the cap, then compacts the file. Both run at the start of every workflow, before its lease is taken; 0 or undefined disables them; other non-positive or non-finite values throw `InvalidArgumentError`, as does `maxSizeBytes` with a store that cannot measure itself. Running and failed runs and the idempotency key ledger are never deleted. A deleted run is forgotten: rerunning its runId executes every step again, side effects included, except steps with an `idempotencyKey`. `Store` gains optional `purgeCompletedRunsOlderThan(tenant, maxAgeMs)`, `evictOldestCompletedRun(tenant)`, `usedBytes()` and `compact()`. Additive: no schema change.
 - 2026-12-18: optional per-step `idempotencyKey` and `externalDedup` (see Reuse rules 9 and Idempotency keys). Storage schema v2: SQLite table `idempotency_keys`, Postgres table `crukx_idempotency_keys`. **Migration:** SQLite state files upgrade in place on first open; on Postgres run `store.migrate()` before deploying. After the upgrade, SDK versions before this one refuse the state ("newer than this SDK"), so upgrade every process sharing a database together. `crukx inspect` (read-only) still reads v1 files. `Store.completeStep` and `Store.failStep` take an optional trailing `idempotencyKey`; `Store.copyStep` now keeps the copied step's `sideEffect`, which is `null` for every forked step, so forking is unchanged. Steps without the new options behave as before.
 - 2026-12-10: the package is named `@crukxdev/sdk` (was `@crukx/sdk`, never published). Migration: change the import path; behaviour and stored state are unchanged.
 - 2026-12-09: added `@crukxdev/sdk/ai` with `generateTextStep`. Its step input is the model's provider and id plus all options except callbacks, `headers`, `abortSignal`, `timeout`, `maxRetries` and telemetry settings. Additive; no migration needed.

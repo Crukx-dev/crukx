@@ -96,6 +96,29 @@ const LEASE = `WITH lease AS (SELECT 1 FROM crukx_runs WHERE ${KEY} AND lease_ow
 const HOLDER_LIVE = `EXISTS (SELECT 1 FROM crukx_runs r
   WHERE r.tenant = i.tenant AND r.workflow = i.workflow AND r.version = i.version
     AND r.run_id = i.run_id AND r.lease_owner = i.owner AND r.lease_expires > ${NOW})`;
+/**
+ * Delete the completed runs `select` picks, with their steps and events, in one statement.
+ * `status = 'completed'` is checked again on the locked row. Returns one row per deleted run.
+ */
+const DELETE_RUNS = (select: string) => `
+  WITH picked AS (${select}),
+  r AS (
+    DELETE FROM crukx_runs x USING picked p
+    WHERE x.tenant = p.tenant AND x.workflow = p.workflow AND x.version = p.version
+      AND x.run_id = p.run_id AND x.status = 'completed'
+    RETURNING x.tenant, x.workflow, x.version, x.run_id
+  ),
+  s AS (
+    DELETE FROM crukx_steps x USING r
+    WHERE x.tenant = r.tenant AND x.workflow = r.workflow AND x.version = r.version
+      AND x.run_id = r.run_id
+  ),
+  e AS (
+    DELETE FROM crukx_events x USING r
+    WHERE x.tenant = r.tenant AND x.workflow = r.workflow AND x.version = r.version
+      AND x.run_id = r.run_id
+  )
+  SELECT 1 AS ok FROM r`;
 /** How often a claim is retried when the key row changed between the claim and the read. */
 const CLAIM_TRIES = 5;
 
@@ -229,7 +252,7 @@ export class PostgresStore implements Store {
        ON CONFLICT (tenant, workflow, version, run_id, name) DO UPDATE SET
          status = 'running', input_hash = excluded.input_hash, side_effect = excluded.side_effect,
          output = NULL, output_hash = NULL, error = NULL, duration_ms = NULL, usage = NULL,
-         attempts = s.attempts + 1, started_at = excluded.started_at, finished_at = NULL
+         fatal = FALSE, attempts = s.attempts + 1, started_at = excluded.started_at, finished_at = NULL
        RETURNING attempts`,
       [name, inputHash, sideEffect],
     );
@@ -412,56 +435,29 @@ export class PostgresStore implements Store {
     return rows.map((r) => JSON.parse(r.body as string) as CrukxEvent);
   }
 
-  async purgeCompletedRunsOlderThan(maxAgeMs: number): Promise<number> {
-    const old = await this.#rows(
-      `SELECT tenant, workflow, version, run_id FROM crukx_runs
-       WHERE status = 'completed' AND updated_at < ${NOW} - $1::bigint`,
-      [maxAgeMs],
+  /**
+   * One statement: the runs are deleted and locked first, so a concurrent acquireRun either
+   * resumed the run before (it is no longer completed and is kept) or recreates it after.
+   */
+  async purgeCompletedRunsOlderThan(tenant: string, maxAgeMs: number) {
+    const rows = await this.#rows(
+      `${DELETE_RUNS(`SELECT tenant, workflow, version, run_id FROM crukx_runs
+         WHERE tenant = $1 AND status = 'completed' AND updated_at < ${NOW} - $2::bigint
+         FOR UPDATE SKIP LOCKED`)}`,
+      [tenant, maxAgeMs],
     );
-    for (const r of old) {
-      await this.#rows(
-        "DELETE FROM crukx_events WHERE tenant=$1 AND workflow=$2 AND version=$3 AND run_id=$4",
-        [r.tenant, r.workflow, r.version, r.run_id],
-      );
-      await this.#rows(
-        "DELETE FROM crukx_steps WHERE tenant=$1 AND workflow=$2 AND version=$3 AND run_id=$4",
-        [r.tenant, r.workflow, r.version, r.run_id],
-      );
-    }
-    const deleted = await this.#rows(
-      `DELETE FROM crukx_runs WHERE status = 'completed' AND updated_at < ${NOW} - $1::bigint RETURNING 1`,
-      [maxAgeMs],
-    );
-    return deleted.length;
+    return rows.length;
   }
 
-  async directorySize(): Promise<number> {
-    // Postgres files are managed by the server; not measurable from here.
-    return 0;
-  }
-
-  async evictOldestCompletedRun(): Promise<boolean> {
-    const [row] = await this.#rows(
-      `WITH del_events AS (
-        DELETE FROM crukx_events e USING crukx_runs r
-        WHERE e.tenant = r.tenant AND e.workflow = r.workflow
-          AND e.version = r.version AND e.run_id = r.run_id
-          AND r.status = 'completed'
-        RETURNING 1
-      ),
-       del_steps AS (
-        DELETE FROM crukx_steps s USING crukx_runs r
-        WHERE s.tenant = r.tenant AND s.workflow = r.workflow
-          AND s.version = r.version AND s.run_id = r.run_id
-          AND r.status = 'completed'
-        RETURNING 1
-      )
-       DELETE FROM crukx_runs
-       WHERE status = 'completed'
-       ORDER BY updated_at ASC LIMIT 1
-       RETURNING 1`,
+  async evictOldestCompletedRun(tenant: string) {
+    const rows = await this.#rows(
+      DELETE_RUNS(`SELECT tenant, workflow, version, run_id FROM crukx_runs
+         WHERE tenant = $1 AND status = 'completed'
+         ORDER BY updated_at, workflow, version, run_id LIMIT 1
+         FOR UPDATE SKIP LOCKED`),
+      [tenant],
     );
-    return row !== undefined;
+    return rows.length > 0;
   }
 
   /** No-op: end the pool you passed in yourself. */

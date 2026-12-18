@@ -1,4 +1,4 @@
-import { mkdirSync, statSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { LeaseLostError, RunInProgressError } from "./errors.js";
@@ -170,17 +170,23 @@ export interface Store {
   recordEvent(event: CrukxEvent): Promise<void>;
   listEvents(key: RunKey): Promise<CrukxEvent[]>;
   /**
-   * Purge completed runs (and their steps and events) whose `updated_at` is older than
-   * `maxAgeMs`. Returns the number of runs purged. Never touches running runs.
+   * Optional retention support. Delete this tenant's completed runs (and their steps and
+   * events) last updated more than `maxAgeMs` ago, by the store's clock. Never touches
+   * running or failed runs, and never the idempotency key ledger. Returns the number deleted.
    */
-  purgeCompletedRunsOlderThan(maxAgeMs: number): Promise<number>;
-  /** Size in bytes of the store's underlying files (0 for in-memory). */
-  directorySize(): Promise<number>;
+  purgeCompletedRunsOlderThan?(
+    tenant: string,
+    maxAgeMs: number,
+  ): Promise<number>;
   /**
-   * Delete the oldest completed run (by `updated_at`) and its steps and events.
-   * Returns true if a run was deleted, false if none existed.
+   * Optional size-cap support. Delete this tenant's least recently updated completed run, with
+   * its steps and events. Returns false when the tenant has no completed run.
    */
-  evictOldestCompletedRun(): Promise<boolean>;
+  evictOldestCompletedRun?(tenant: string): Promise<boolean>;
+  /** Optional size-cap support: bytes the stored data occupies, excluding free pages. */
+  usedBytes?(): Promise<number>;
+  /** Optional: give space freed by deletes back to the file system. Best-effort. */
+  compact?(): Promise<void>;
   close(): void;
 }
 
@@ -242,13 +248,9 @@ type Row = Record<string, unknown>;
 /** Local store on SQLite via node:sqlite (no native dependency). Safe across processes (WAL + busy timeout). */
 export class SqliteStore implements Store {
   readonly #db: DatabaseSync;
-  readonly #path: string;
-  readonly #readonly: boolean;
 
   /** `readOnly` opens an existing state db without creating, migrating or locking it. */
   constructor(path: string, options: { readOnly?: boolean } = {}) {
-    this.#path = path;
-    this.#readonly = !!options.readOnly;
     if (options.readOnly) {
       this.#db = new DatabaseSync(path, { readOnly: true });
       const { user_version } = this.#db
@@ -439,7 +441,7 @@ export class SqliteStore implements Store {
            ON CONFLICT (tenant, workflow, version, run_id, name) DO UPDATE SET
              status = 'running', input_hash = excluded.input_hash, side_effect = excluded.side_effect,
              output = NULL, output_hash = NULL, error = NULL, duration_ms = NULL, usage = NULL,
-             attempts = steps.attempts + 1, started_at = excluded.started_at, finished_at = NULL
+             fatal = 0, attempts = steps.attempts + 1, started_at = excluded.started_at, finished_at = NULL
            RETURNING attempts`,
         )
         .get(...k(key), name, inputHash, sideEffect, Date.now()) as {
@@ -642,87 +644,62 @@ export class SqliteStore implements Store {
     ).map((r) => JSON.parse(r.body) as CrukxEvent);
   }
 
-  async purgeCompletedRunsOlderThan(maxAgeMs: number): Promise<number> {
+  async purgeCompletedRunsOlderThan(tenant: string, maxAgeMs: number) {
     const cutoff = Date.now() - maxAgeMs;
     return this.#tx(() => {
       const rows = this.#db
         .prepare(
           `SELECT tenant, workflow, version, run_id FROM runs
-           WHERE status = 'completed' AND updated_at < ?`,
+           WHERE tenant = ? AND status = 'completed' AND updated_at < ?`,
         )
-        .all(cutoff) as Row[];
-      let purged = 0;
-      for (const row of rows) {
-        const key: RunKey = {
-          tenant: row.tenant as string,
-          workflow: row.workflow as string,
-          version: row.version as string,
-          runId: row.run_id as string,
-        };
-        this.#db
-          .prepare(`DELETE FROM events WHERE ${KEY_WHERE}`)
-          .run(...k(key));
-        this.#db.prepare(`DELETE FROM steps WHERE ${KEY_WHERE}`).run(...k(key));
-        this.#db.prepare(`DELETE FROM runs WHERE ${KEY_WHERE}`).run(...k(key));
-        purged += 1;
-      }
-      return purged;
+        .all(tenant, cutoff) as Row[];
+      for (const row of rows) this.#deleteRun(row);
+      return rows.length;
     });
   }
 
-  async directorySize(): Promise<number> {
-    if (this.#readonly) return 0;
-    const path = this.#path;
-    if (path === ":memory:") return 0;
-    let size = 0;
-    for (const suffix of ["", "-wal", "-shm"]) {
-      try {
-        size += this.#statSize(path + suffix);
-      } catch {
-        // file does not exist yet
-      }
-    }
-    return size;
-  }
-
-  async evictOldestCompletedRun(): Promise<boolean> {
-    const evicted = this.#tx(() => {
+  async evictOldestCompletedRun(tenant: string) {
+    return this.#tx(() => {
       const row = this.#db
         .prepare(
           `SELECT tenant, workflow, version, run_id FROM runs
-           WHERE status = 'completed'
-           ORDER BY updated_at ASC LIMIT 1`,
+           WHERE tenant = ? AND status = 'completed'
+           ORDER BY updated_at, workflow, version, run_id LIMIT 1`,
         )
-        .get() as Row | undefined;
+        .get(tenant) as Row | undefined;
       if (!row) return false;
-      const key: RunKey = {
-        tenant: row.tenant as string,
-        workflow: row.workflow as string,
-        version: row.version as string,
-        runId: row.run_id as string,
-      };
-      this.#db.prepare(`DELETE FROM events WHERE ${KEY_WHERE}`).run(...k(key));
-      this.#db.prepare(`DELETE FROM steps WHERE ${KEY_WHERE}`).run(...k(key));
-      this.#db.prepare(`DELETE FROM runs WHERE ${KEY_WHERE}`).run(...k(key));
+      this.#deleteRun(row);
       return true;
     });
-    if (evicted && !this.#readonly && this.#path !== ":memory:") {
-      // Reclaim the freed pages so directorySize actually drops.
-      try {
-        this.#db.exec("VACUUM");
-      } catch {
-        // VACUUM can fail under concurrent readers; size reclaim is best-effort.
-      }
-    }
-    return evicted;
   }
 
-  #statSize(path: string): number {
+  /**
+   * Pages in use, not file size: deleted rows only free pages inside the file, and in WAL mode
+   * the -wal file can grow while data shrinks, so file sizes cannot tell when to stop evicting.
+   */
+  async usedBytes() {
+    const one = (pragma: string) =>
+      Number(
+        Object.values(this.#db.prepare(`PRAGMA ${pragma}`).get() ?? {})[0],
+      );
+    return (one("page_count") - one("freelist_count")) * one("page_size");
+  }
+
+  /** VACUUM, then truncate the WAL, so freed pages leave the disk. Skipped if another connection is busy. */
+  async compact() {
     try {
-      return statSync(path).size;
+      this.#db.exec("VACUUM");
+      this.#db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     } catch {
-      return 0;
+      // Another connection holds a transaction; the space is reused by later writes anyway.
     }
+  }
+
+  /** Inside a transaction: delete one run with its steps and events. */
+  #deleteRun(row: Row) {
+    const key = [row.tenant, row.workflow, row.version, row.run_id] as string[];
+    for (const table of ["events", "steps", "runs"])
+      this.#db.prepare(`DELETE FROM ${table} WHERE ${KEY_WHERE}`).run(...key);
   }
 
   close() {

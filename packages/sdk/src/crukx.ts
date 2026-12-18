@@ -35,14 +35,17 @@ export interface CrukxOptions {
   /** Called for every run/step event. Exceptions thrown here are logged, never fail the workflow. */
   onEvent?: (event: CrukxEvent) => void;
   /**
-   * Purge completed runs older than this many days (and their steps/events).
-   * Runs this retention on every workflow start. 0 or undefined disables it.
+   * Delete this tenant's completed runs (with their steps and events) last updated more than
+   * this many days ago. Checked at the start of every workflow. Fractions are allowed.
+   * 0 or undefined disables it. A deleted run is forgotten: running its runId again executes
+   * every step again, side effects included, except steps with an `idempotencyKey`.
    */
   retentionDays?: number;
   /**
-   * Max size of the `.crukx/` directory in bytes. When the directory exceeds it,
-   * the oldest completed runs are evicted until it is back under the cap.
-   * 0 or undefined disables it.
+   * Cap on the bytes the state database holds. At the start of every workflow, while it holds
+   * more, this tenant's least recently updated completed runs are deleted; then the file is
+   * compacted. Running and failed runs and idempotency keys are never deleted, so the cap is
+   * a target, not a guarantee. SqliteStore only. 0 or undefined disables it.
    */
   maxSizeBytes?: number;
 }
@@ -85,10 +88,13 @@ export interface StepOptions {
    */
   externalDedup?: boolean;
   /**
-   * Per-step timeout in milliseconds. If the step's fn does not settle within this
-   * time, the step is marked failed with a StepTimeoutError so resume can proceed
-   * past it instead of being blocked forever on a hung step. 0 or undefined means
-   * no timeout (a step can still hang the run).
+   * Per-step timeout in milliseconds (at most 2147483647). If fn does not settle in time,
+   * `s.signal` is aborted and the step throws StepTimeoutError, so the run fails and can be
+   * resumed instead of hanging. JavaScript cannot stop fn: pass `s.signal` to what it awaits.
+   * The step is marked failed and executes again on resume, except a `"reuse-result"` side
+   * effect: it may still complete, so it is treated as interrupted (SideEffectUncertainError
+   * on resume, or re-executed with `externalDedup`) and keeps its idempotency key.
+   * 0 or undefined: no timeout.
    */
   timeoutMs?: number;
 }
@@ -103,6 +109,8 @@ export interface StepContext {
   idempotencyKey: string;
   /** Report provider usage for this execution. Repeated calls are summed. */
   reportUsage(usage: Usage): void;
+  /** Aborted when the step times out (`timeoutMs`). Pass it to fetch and SDK calls. */
+  signal: AbortSignal;
 }
 
 export interface WorkflowContext {
@@ -152,8 +160,19 @@ export class Crukx {
           join(process.cwd(), ".crukx", "state.db"),
       );
     this.#onEvent = options.onEvent;
-    this.#retentionDays = options.retentionDays;
-    this.#maxSizeBytes = options.maxSizeBytes;
+    this.#retentionDays = limit("retentionDays", options.retentionDays);
+    this.#maxSizeBytes = limit("maxSizeBytes", options.maxSizeBytes);
+    if (this.#retentionDays && !this.#store.purgeCompletedRunsOlderThan)
+      throw new InvalidArgumentError(
+        "retentionDays: this store cannot purge runs",
+      );
+    if (
+      this.#maxSizeBytes &&
+      !(this.#store.usedBytes && this.#store.evictOldestCompletedRun)
+    )
+      throw new InvalidArgumentError(
+        "maxSizeBytes: this store cannot measure its size (SqliteStore can)",
+      );
   }
 
   async workflow<T>(
@@ -175,12 +194,13 @@ export class Crukx {
         ? undefined
         : { ...key, runId: options.forkFrom };
 
+    // Before taking the lease, so compacting never delays the heartbeat. Only completed runs
+    // are deleted; maintenance failures are logged and never fail the workflow.
+    await this.#evict().catch((e) => {
+      console.error("[crukx] retention failed:", e);
+    });
     const owner = `${MACHINE}:${process.pid}:${randomUUID()}`;
     await this.#store.acquireRun(key, owner, LEASE_TTL_MS, isOwnerDead);
-    // Retention / size-cap maintenance on completed runs (never the current run).
-    await this.#evict().catch((e) => {
-      console.error("[crukx] eviction failed:", e);
-    });
     const seen = new Set<string>();
     const ctx: WorkflowContext = {
       workflow: key.workflow,
@@ -213,22 +233,23 @@ export class Crukx {
     }
   }
 
-  /** Retention and max-size maintenance on completed runs. Never touches the current run. */
+  /** Retention and size-cap maintenance on this tenant's completed runs. */
   async #evict(): Promise<void> {
-    if (this.#retentionDays === undefined && this.#maxSizeBytes === undefined)
-      return;
-    if (this.#retentionDays !== undefined) {
-      const maxAgeMs = this.#retentionDays * 24 * 60 * 60 * 1000;
-      await this.#store.purgeCompletedRunsOlderThan(maxAgeMs);
-    }
-    if (this.#maxSizeBytes !== undefined) {
-      while (true) {
-        const size = await this.#store.directorySize();
-        if (size <= this.#maxSizeBytes) break;
-        const evicted = await this.#store.evictOldestCompletedRun();
-        if (!evicted) break;
-      }
-    }
+    const store = this.#store;
+    if (this.#retentionDays)
+      await store.purgeCompletedRunsOlderThan?.(
+        this.#tenant,
+        this.#retentionDays * 24 * 60 * 60 * 1000,
+      );
+    const cap = this.#maxSizeBytes;
+    if (!cap || !store.usedBytes || !store.evictOldestCompletedRun) return;
+    let evicted = 0;
+    while (
+      (await store.usedBytes()) > cap &&
+      (await store.evictOldestCompletedRun(this.#tenant))
+    )
+      evicted++;
+    if (evicted > 0) await store.compact?.();
   }
 
   async #step<T>(
@@ -273,6 +294,14 @@ export class Crukx {
       throw new InvalidArgumentError(
         `step "${name}": externalDedup needs sideEffect "reuse-result" or an idempotencyKey`,
       );
+    const timeoutMs = options?.timeoutMs ?? 0;
+    if (
+      typeof timeoutMs !== "number" ||
+      !(timeoutMs >= 0 && timeoutMs <= MAX_TIMEOUT_MS)
+    )
+      throw new InvalidArgumentError(
+        `step "${name}": timeoutMs must be between 0 and ${MAX_TIMEOUT_MS}`,
+      );
     if (idemKey !== undefined && !this.#store.claimIdempotencyKey)
       throw new InvalidArgumentError(
         `step "${name}": this store does not support idempotencyKey`,
@@ -282,10 +311,14 @@ export class Crukx {
     );
 
     const prev = await this.#store.getStep(key, name);
-    // A fatally failed step (poison pill) is never re-executed on resume: re-throw so the
-    // workflow fails fast instead of blindly repeating a doomed step.
-    if (prev && prev.status === "failed" && prev.fatal) {
-      throw new FatalStepError(name, prev.error ?? "unknown");
+    // A fatally failed step (poison pill) is not re-executed with the same input and version:
+    // the recorded error is re-thrown. Changing either (a fix) lets it execute again.
+    if (
+      prev?.status === "failed" &&
+      prev.fatal &&
+      prev.inputHash === inputHash
+    ) {
+      throw FatalStepError.recorded(name, prev.error ?? "");
     }
     if (prev && sideEffect !== "execute-again") {
       if (prev.status === "completed" && prev.inputHash === inputHash) {
@@ -359,8 +392,10 @@ export class Crukx {
       sideEffect,
     );
     let usage: Usage | null = null;
+    const abort = new AbortController();
     const s: StepContext = {
       attempt,
+      signal: abort.signal,
       idempotencyKey: sha256(
         canonicalize(
           idemKey !== undefined
@@ -382,20 +417,30 @@ export class Crukx {
     const t0 = performance.now();
     let output: string;
     let ran = false;
+    let timedOut = false;
     try {
-      const value = await this.#runWithTimeout(name, options?.timeoutMs, () =>
-        fn(s),
+      const value = await withTimeout(
+        timeoutMs,
+        abort,
+        () => fn(s),
+        () => {
+          timedOut = true;
+          return new StepTimeoutError(name, timeoutMs);
+        },
       );
       ran = true;
       output = canonicalize({ value });
     } catch (e) {
       const durationMs = Math.round(performance.now() - t0);
       const error = message(e);
-      const isFatal = e instanceof FatalStepError;
-      // The effect of a "reuse-result" step already happened if fn returned; its result just
-      // could not be stored. Leave the step "running" so a rerun raises
-      // SideEffectUncertainError instead of repeating the effect.
-      if (!(ran && sideEffect === "reuse-result")) {
+      const isFatal =
+        e instanceof FatalStepError ||
+        (e as { code?: unknown } | null)?.code === "FATAL_STEP";
+      // The effect of a "reuse-result" step already happened if fn returned (its result just
+      // could not be stored), and may still happen if it timed out (fn keeps running). Leave
+      // the step "running" and its key held, so a rerun raises SideEffectUncertainError
+      // instead of repeating the effect.
+      if (!((ran || timedOut) && sideEffect === "reuse-result")) {
         await this.#store.failStep(
           key,
           owner,
@@ -471,32 +516,6 @@ export class Crukx {
     };
   }
 
-  /**
-   * Run `fn`, rejecting with StepTimeoutError if it does not settle within
-   * `timeoutMs`. The underlying promise cannot be cancelled in JavaScript, so a
-   * hung fn may keep running in the background; its result is discarded and the
-   * step is marked failed so resume can proceed past it.
-   */
-  async #runWithTimeout<T>(
-    name: string,
-    timeoutMs: number | undefined,
-    fn: () => Promise<T> | T,
-  ): Promise<T> {
-    if (!timeoutMs || timeoutMs <= 0) return fn();
-    let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new StepTimeoutError(name, timeoutMs)),
-        timeoutMs,
-      );
-    });
-    try {
-      return await Promise.race([Promise.resolve().then(fn), timeout]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-
   close(): void {
     this.#store.close();
   }
@@ -533,8 +552,48 @@ function nonEmpty(what: string, v: unknown): asserts v is string {
     throw new InvalidArgumentError(`${what} must be a non-empty string`);
 }
 
+/** Largest delay setTimeout honours; above it Node fires the timer at once. */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+/**
+ * Settle with fn, or reject with `onTimeout()` and abort `abort` after `ms` (0: never). fn
+ * cannot be stopped; a late result or rejection is ignored.
+ */
+async function withTimeout<T>(
+  ms: number,
+  abort: AbortController,
+  fn: () => Promise<T> | T,
+  onTimeout: () => Error,
+): Promise<T> {
+  if (ms === 0) return fn();
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const e = onTimeout();
+      abort.abort(e);
+      reject(e);
+    }, ms);
+  });
+  try {
+    return await Promise.race([Promise.resolve().then(fn), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A retention option: undefined or 0 disables it; otherwise a positive finite number. */
+function limit(what: string, v: unknown): number | undefined {
+  if (v === undefined || v === 0) return undefined;
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0)
+    throw new InvalidArgumentError(
+      `${what} must be a positive number, or 0 to disable`,
+    );
+  return v;
+}
+
 function message(e: unknown): string {
-  if (e instanceof NonSerializableError) return e.message;
+  if (e instanceof NonSerializableError || e instanceof FatalStepError)
+    return e.message;
   return e instanceof Error ? `${e.name}: ${e.message}` : String(e);
 }
 

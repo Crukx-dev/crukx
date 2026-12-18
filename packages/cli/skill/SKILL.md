@@ -86,6 +86,10 @@ Calls with tools or structured `output` are refused; use `ctx.step` with an expl
      with a different `input` throws `IdempotencyConflictError`.
    - `externalDedup: true` only when fn passes `s.idempotencyKey` to an API that deduplicates
      by it: an interrupted step is then retried under the same key instead of throwing.
+   - Give slow external calls `timeoutMs` and pass `s.signal` to them; a hung step otherwise
+     holds its run forever.
+   - Throw `FatalStepError` for failures a retry cannot fix; resume then fails fast instead of
+     re-running the step (until its `input` or `version` changes).
 7. **One execution per run at a time** — a concurrent call with the same runId throws
    `RunInProgressError`.
 8. **Branch** from existing work: `{ runId: "alt", forkFrom: "main" }` reuses matching

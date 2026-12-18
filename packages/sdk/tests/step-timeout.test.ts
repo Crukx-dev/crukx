@@ -1,5 +1,15 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { Crukx, StepTimeoutError } from "../src/index.js";
+import {
+  Crukx,
+  InvalidArgumentError,
+  SideEffectUncertainError,
+  StepTimeoutError,
+} from "../src/index.js";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe("step timeout", () => {
   it("marks a hung step failed and does not block resume", async () => {
@@ -61,4 +71,75 @@ describe("step timeout", () => {
     );
     expect(result).toBe(7);
   });
+
+  it("aborts s.signal with the StepTimeoutError", async () => {
+    const c = new Crukx({ dbPath: ":memory:" });
+    let signal: AbortSignal | undefined;
+    await expect(
+      c.workflow("wf", { runId: "r" }, (ctx) =>
+        ctx.step("a", { timeoutMs: 20 }, async (s) => {
+          signal = s.signal;
+          return new Promise(() => {});
+        }),
+      ),
+    ).rejects.toThrow(StepTimeoutError);
+    expect(signal?.aborted).toBe(true);
+    expect(signal?.reason).toBeInstanceOf(StepTimeoutError);
+  });
+
+  it("a timed-out side effect is not repeated on resume: it may still have happened", async () => {
+    const c = new Crukx({ dbPath: ":memory:" });
+    let charges = 0;
+    const wf = (externalDedup: boolean) =>
+      c.workflow("wf", { runId: "r" }, (ctx) =>
+        ctx.step(
+          "charge",
+          { sideEffect: "reuse-result", externalDedup, timeoutMs: 20 },
+          async () => {
+            charges++;
+            await sleep(charges === 1 ? 50 : 0);
+            return "charged";
+          },
+        ),
+      );
+    await expect(wf(false)).rejects.toThrow(StepTimeoutError);
+    await sleep(60); // the first charge lands after the timeout
+    await expect(wf(false)).rejects.toThrow(SideEffectUncertainError);
+    expect(charges).toBe(1);
+    // Declared provider deduplication makes retrying safe.
+    expect(await wf(true)).toBe("charged");
+    expect(charges).toBe(2);
+  });
+
+  it("a timed-out keyed step keeps its key, so no other run repeats the effect", async () => {
+    const c = new Crukx({
+      dbPath: join(mkdtempSync(join(tmpdir(), "crukx-")), "db"),
+    });
+    let charges = 0;
+    const wf = (runId: string) =>
+      c.workflow("wf", { runId }, (ctx) =>
+        ctx.step("charge", { idempotencyKey: "k", timeoutMs: 20 }, async () => {
+          charges++;
+          await sleep(60);
+          return "charged";
+        }),
+      );
+    await expect(wf("r1")).rejects.toThrow(StepTimeoutError);
+    await expect(wf("r2")).rejects.toThrow(SideEffectUncertainError);
+    expect(charges).toBe(1);
+  });
+
+  it.each([-1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31, "100"])(
+    "rejects timeoutMs %s before executing",
+    async (timeoutMs) => {
+      const c = new Crukx({ dbPath: ":memory:" });
+      let n = 0;
+      await expect(
+        c.workflow("wf", { runId: "r" }, (ctx) =>
+          ctx.step("a", { timeoutMs: timeoutMs as number }, async () => ++n),
+        ),
+      ).rejects.toThrow(InvalidArgumentError);
+      expect(n).toBe(0);
+    },
+  );
 });

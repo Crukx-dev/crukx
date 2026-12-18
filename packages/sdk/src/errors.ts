@@ -118,6 +118,16 @@ export class FatalStepError extends CrukxError {
     this.step = step;
     this.reason = reason;
   }
+
+  /** The error re-thrown on resume, rebuilt from the recorded message. */
+  static recorded(step: string, error: string): FatalStepError {
+    const prefix = `step "${step}" failed fatally: `;
+    const reason = error.replace(/^FatalStepError: /, "");
+    return new FatalStepError(
+      step,
+      reason.startsWith(prefix) ? reason.slice(prefix.length) : reason,
+    );
+  }
 }
 
 /**
