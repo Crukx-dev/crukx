@@ -81,6 +81,11 @@ Calls with tools or structured `output` are refused; use `ctx.step` with an expl
    - If a `reuse-result` step was interrupted mid-flight, Crukx throws
      `SideEffectUncertainError` instead of guessing. Pass `s.idempotencyKey` to APIs that
      support idempotency keys (Stripe, many email APIs).
+   - `idempotencyKey: \`charge:${orderId}\`` makes the effect happen at most once per key in
+     the tenant, across all runs; later steps with the key get the recorded result. Same key
+     with a different `input` throws `IdempotencyConflictError`.
+   - `externalDedup: true` only when fn passes `s.idempotencyKey` to an API that deduplicates
+     by it: an interrupted step is then retried under the same key instead of throwing.
 7. **One execution per run at a time** — a concurrent call with the same runId throws
    `RunInProgressError`.
 8. **Branch** from existing work: `{ runId: "alt", forkFrom: "main" }` reuses matching

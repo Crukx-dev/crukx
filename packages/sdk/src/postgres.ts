@@ -1,11 +1,13 @@
 import { LeaseLostError, RunInProgressError } from "./errors.js";
 import {
   type CrukxEvent,
+  type IdempotencyClaim,
   type RunKey,
   type SideEffectPolicy,
   type StepRecord,
   type Store,
   type Usage,
+  toCompletedClaim,
   toRun,
   toStep,
 } from "./store.js";
@@ -24,7 +26,7 @@ export interface PostgresClient {
   ): PromiseLike<{ rows: PgRow[] } | PgRow[]>;
 }
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 /**
  * One DO block, so it is a single atomic statement on every driver (including Neon over HTTP).
@@ -60,6 +62,17 @@ BEGIN
     type TEXT NOT NULL, at BIGINT NOT NULL, body TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS crukx_events_run ON crukx_events (tenant, workflow, version, run_id, id);
+  CREATE TABLE IF NOT EXISTS crukx_idempotency_keys (
+    tenant TEXT NOT NULL, key TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('running','completed')),
+    owner TEXT NOT NULL,
+    workflow TEXT NOT NULL, version TEXT NOT NULL, run_id TEXT NOT NULL, step TEXT NOT NULL,
+    output TEXT, output_hash TEXT, duration_ms BIGINT, usage TEXT,
+    attempts INTEGER NOT NULL, started_at BIGINT NOT NULL, finished_at BIGINT,
+    PRIMARY KEY (tenant, key),
+    CHECK (status <> 'completed' OR (output IS NOT NULL AND output_hash IS NOT NULL))
+  );
   INSERT INTO crukx_schema (version) VALUES (${SCHEMA_VERSION}) ON CONFLICT DO NOTHING;
 END
 $crukx$`;
@@ -73,6 +86,16 @@ const KEY = "tenant = $1 AND workflow = $2 AND version = $3 AND run_id = $4";
  * or waits until this statement commits.
  */
 const LEASE = `WITH lease AS (SELECT 1 FROM crukx_runs WHERE ${KEY} AND lease_owner = $5 FOR SHARE)`;
+
+/**
+ * True while the execution that holds idempotency key row `i` still holds its run's lease.
+ * When that run is taken over or finished, its lease owner changes and the holder is dead.
+ */
+const HOLDER_LIVE = `EXISTS (SELECT 1 FROM crukx_runs r
+  WHERE r.tenant = i.tenant AND r.workflow = i.workflow AND r.version = i.version
+    AND r.run_id = i.run_id AND r.lease_owner = i.owner AND r.lease_expires > ${NOW})`;
+/** How often a claim is retried when the key row changed between the claim and the read. */
+const CLAIM_TRIES = 5;
 
 const k = (key: RunKey) => [key.tenant, key.workflow, key.version, key.runId];
 const json = (usage: Usage | null) => usage && JSON.stringify(usage);
@@ -219,16 +242,36 @@ export class PostgresStore implements Store {
     outputHash: string,
     durationMs: number,
     usage: Usage | null,
+    idempotencyKey?: string,
   ) {
+    // The key is completed by the same statement, and the step only if the key was.
+    const idem = idempotencyKey !== undefined;
     await this.#fenced(
       key,
       owner,
-      `${LEASE}
+      `${LEASE}${
+        idem
+          ? `, i AS (
+       UPDATE crukx_idempotency_keys SET status = 'completed', output = $7, output_hash = $8,
+         duration_ms = $9::bigint, usage = $10, finished_at = ${NOW}
+       WHERE tenant = $1 AND key = $11 AND owner = $5 AND status = 'running'
+         AND EXISTS (SELECT 1 FROM lease)
+       RETURNING 1)`
+          : ""
+      }
        UPDATE crukx_steps SET status = 'completed', output = $7, output_hash = $8,
          duration_ms = $9::bigint, usage = $10, finished_at = ${NOW}
        WHERE ${KEY} AND name = $6 AND status = 'running' AND EXISTS (SELECT 1 FROM lease)
+         ${idem ? "AND EXISTS (SELECT 1 FROM i)" : ""}
        RETURNING 1 AS ok`,
-      [name, output, outputHash, durationMs, json(usage)],
+      [
+        name,
+        output,
+        outputHash,
+        durationMs,
+        json(usage),
+        ...(idem ? [idempotencyKey] : []),
+      ],
     );
   }
 
@@ -239,16 +282,31 @@ export class PostgresStore implements Store {
     error: string,
     durationMs: number,
     usage: Usage | null,
+    idempotencyKey?: string,
   ) {
+    const idem = idempotencyKey !== undefined;
     await this.#fenced(
       key,
       owner,
-      `${LEASE}
+      `${LEASE}${
+        idem
+          ? `, d AS (
+       DELETE FROM crukx_idempotency_keys
+       WHERE tenant = $1 AND key = $10 AND owner = $5 AND status = 'running'
+         AND EXISTS (SELECT 1 FROM lease))`
+          : ""
+      }
        UPDATE crukx_steps SET status = 'failed', error = $7, duration_ms = $8::bigint,
          usage = $9, finished_at = ${NOW}
        WHERE ${KEY} AND name = $6 AND status = 'running' AND EXISTS (SELECT 1 FROM lease)
        RETURNING 1 AS ok`,
-      [name, text(error), durationMs, json(usage)],
+      [
+        name,
+        text(error),
+        durationMs,
+        json(usage),
+        ...(idem ? [idempotencyKey] : []),
+      ],
     );
   }
 
@@ -259,11 +317,11 @@ export class PostgresStore implements Store {
       `${LEASE}
        INSERT INTO crukx_steps
          (tenant, workflow, version, run_id, name, status, input_hash, output, output_hash,
-          attempts, duration_ms, usage, started_at, finished_at)
-       SELECT $1, $2, $3, $4, $6, 'completed', $7, $8, $9, 0, $10::bigint, $11, $12::bigint, $13::bigint
+          attempts, duration_ms, usage, started_at, finished_at, side_effect)
+       SELECT $1, $2, $3, $4, $6, 'completed', $7, $8, $9, 0, $10::bigint, $11, $12::bigint, $13::bigint, $14
        FROM lease
        ON CONFLICT (tenant, workflow, version, run_id, name) DO UPDATE SET
-         status = 'completed', input_hash = excluded.input_hash, side_effect = NULL,
+         status = 'completed', input_hash = excluded.input_hash, side_effect = excluded.side_effect,
          output = excluded.output, output_hash = excluded.output_hash, error = NULL, attempts = 0,
          duration_ms = excluded.duration_ms, usage = excluded.usage,
          started_at = excluded.started_at, finished_at = excluded.finished_at
@@ -277,7 +335,57 @@ export class PostgresStore implements Store {
         json(s.usage),
         s.startedAt,
         s.finishedAt,
+        s.sideEffect,
       ],
+    );
+  }
+
+  /**
+   * The claim itself is one statement: insert the key, or take over a key whose holder is dead
+   * when allowed. Only when nothing was claimed is the row read, to say why.
+   */
+  async claimIdempotencyKey(
+    key: RunKey,
+    owner: string,
+    step: string,
+    idempotencyKey: string,
+    inputHash: string,
+    options: { takeOver: boolean },
+  ): Promise<IdempotencyClaim> {
+    for (let i = 0; i < CLAIM_TRIES; i++) {
+      const claimed = await this.#rows(
+        `${LEASE}
+         INSERT INTO crukx_idempotency_keys AS i
+           (tenant, key, input_hash, status, owner, workflow, version, run_id, step, attempts, started_at)
+         SELECT $1, $6, $7, 'running', $5, $2, $3, $4, $8, 1, ${NOW} FROM lease
+         ON CONFLICT (tenant, key) DO UPDATE SET
+           owner = excluded.owner, workflow = excluded.workflow, version = excluded.version,
+           run_id = excluded.run_id, step = excluded.step, attempts = i.attempts + 1,
+           started_at = excluded.started_at
+         WHERE $9::boolean AND i.status = 'running' AND i.input_hash = excluded.input_hash
+           AND NOT ${HOLDER_LIVE}
+         RETURNING 1 AS ok`,
+        [...k(key), owner, idempotencyKey, inputHash, step, options.takeOver],
+      );
+      if (claimed.length === 1) return { status: "claimed" };
+      const [row] = await this.#rows(
+        `SELECT i.*, ${HOLDER_LIVE} AS live,
+           EXISTS (SELECT 1 FROM crukx_runs WHERE ${KEY} AND lease_owner = $5) AS leased
+         FROM (SELECT 1) one
+         LEFT JOIN crukx_idempotency_keys i ON i.tenant = $1 AND i.key = $6`,
+        [...k(key), owner, idempotencyKey],
+      );
+      if (!row?.leased) throw new LeaseLostError(key.runId);
+      // Deleted (its holder failed) or taken over since the claim: claim again.
+      if (row.key === null) continue;
+      if (row.input_hash !== inputHash) return { status: "conflict" };
+      if (row.status === "completed") return toCompletedClaim(row);
+      const runId = row.run_id as string;
+      if (row.live) return { status: "in-use", runId };
+      if (!options.takeOver) return { status: "uncertain", runId };
+    }
+    throw new Error(
+      `could not claim idempotency key "${idempotencyKey}" after ${CLAIM_TRIES} tries`,
     );
   }
 

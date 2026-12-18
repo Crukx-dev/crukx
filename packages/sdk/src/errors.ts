@@ -60,13 +60,37 @@ export class DuplicateStepError extends CrukxError {
 /**
  * A side-effecting step was interrupted mid-execution, so Crukx cannot tell whether
  * its effect happened. Check the external system, then rerun with
- * `sideEffect: "execute-again"` or a new runId.
+ * `sideEffect: "execute-again"` or a new runId. If the step passes `s.idempotencyKey` to an
+ * API that deduplicates by it, declare `externalDedup: true` and it is executed again instead.
  */
 export class SideEffectUncertainError extends CrukxError {
   constructor(step: string) {
     super(
       "SIDE_EFFECT_UNCERTAIN",
       `side-effecting step "${step}" was interrupted; whether its effect happened is unknown`,
+    );
+  }
+}
+
+/**
+ * The idempotency key was already used with a different step input. One key names one
+ * effect: use a new key for a different effect.
+ */
+export class IdempotencyConflictError extends CrukxError {
+  constructor(step: string, key: string) {
+    super(
+      "IDEMPOTENCY_CONFLICT",
+      `step "${step}": idempotency key "${key}" was already used with a different input`,
+    );
+  }
+}
+
+/** Another live execution is running a step with this idempotency key right now. */
+export class IdempotencyKeyInUseError extends CrukxError {
+  constructor(step: string, key: string, runId: string) {
+    super(
+      "IDEMPOTENCY_KEY_IN_USE",
+      `step "${step}": idempotency key "${key}" is held by a live execution of run "${runId}"`,
     );
   }
 }

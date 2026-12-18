@@ -55,6 +55,8 @@ child process mid-workflow and restarts it.
 | `ctx.step(name, { input }, fn)` | A recorded unit of work. `input` = everything the result depends on; change it and the step re-executes. Names are unique per run. |
 | `version` | On a step or workflow. Bump it when code changes so old results are not reused. |
 | `sideEffect` | `"reuse-result"` (do once) or `"execute-again"` (every run). Required for steps that touch the outside world. |
+| `idempotencyKey` | Optional key naming a step's effect (`charge:${orderId}`). The effect runs at most once per key in the tenant, across all runs; later steps with the key get the recorded result. |
+| `externalDedup` | Declare that the step passes `s.idempotencyKey` to an API that deduplicates by it; an interrupted step is then retried instead of raising `SideEffectUncertainError`. |
 | `forkFrom` | Start a new run that reuses matching completed steps of another run — branching without recomputing. |
 | `tenant` | Isolation boundary; part of every key. |
 
@@ -68,11 +70,52 @@ returns, so behaviour does not change between fresh and resumed runs.
 - One execution per run at a time (`RunInProgressError`); a crashed process's claim is taken over
   at once on the same machine (SQLite), or after 30 s elsewhere and on Postgres. A process that lost its claim cannot write.
 - Failed or interrupted work is never reported as completed.
-- **Not exactly-once for external effects.** An interrupted `"reuse-result"` side effect raises
-  `SideEffectUncertainError` instead of guessing; `s.idempotencyKey` is provided for APIs that
-  deduplicate.
+- **Exactly-once for external effects only with the provider's help.** An interrupted
+  `"reuse-result"` side effect raises `SideEffectUncertainError` instead of guessing. See
+  [Side effects without duplicates](#side-effects-without-duplicates) for what closes the gap.
 
 Full contract: [`docs/contracts.md`](docs/contracts.md).
+
+## Side effects without duplicates
+
+Give a step that sends an email or takes a payment an `idempotencyKey`, and pass
+`s.idempotencyKey` on to the provider:
+
+```ts
+const charge = await ctx.step(
+  "charge",
+  {
+    input: { orderId, amount },
+    idempotencyKey: `charge:${orderId}`, // one key per effect in your domain
+    externalDedup: true, // Stripe deduplicates by idempotency key
+  },
+  async (s) => {
+    const pi = await stripe.paymentIntents.create(
+      { amount, currency: "usd" },
+      { idempotencyKey: s.idempotencyKey },
+    );
+    return { id: pi.id, status: pi.status }; // plain JSON
+  },
+);
+```
+
+- **Once per key, across runs.** Crukx records the effect under the key for the whole tenant.
+  A step with the same key in any later run, workflow or version returns the recorded result
+  and does not execute. This holds when no provider deduplicates.
+- **The same key with a different `input`** throws `IdempotencyConflictError`. A key names
+  one effect.
+- **One holder at a time.** While a live execution runs the step, another one with the key
+  throws `IdempotencyKeyInUseError`.
+- **A failure releases the key.** If fn throws, the key is released and a later run executes
+  the step.
+- **A crash between the provider call and the record** is the one gap Crukx cannot close by
+  itself. Without `externalDedup` the next run raises `SideEffectUncertainError`. With it,
+  the step is executed again under the same `s.idempotencyKey`, and the provider turns the
+  repeat into a no-op. Set it only for APIs that deduplicate.
+
+`externalDedup` also works without `idempotencyKey`, on any `sideEffect: "reuse-result"` step.
+Keys are kept as long as the state database; delete old rows of `idempotency_keys`
+(`crukx_idempotency_keys` on Postgres) to forget them.
 
 ## With the AI SDK
 

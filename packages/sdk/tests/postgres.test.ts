@@ -7,6 +7,8 @@ import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   Crukx,
+  IdempotencyConflictError,
+  IdempotencyKeyInUseError,
   IntegrityError,
   LeaseLostError,
   type PostgresClient,
@@ -29,7 +31,9 @@ beforeAll(async () => {
   await store.migrate();
 }, 60_000);
 beforeEach(async () => {
-  await sql("TRUNCATE crukx_runs, crukx_steps, crukx_events");
+  await sql(
+    "TRUNCATE crukx_runs, crukx_steps, crukx_events, crukx_idempotency_keys",
+  );
 });
 afterAll(async () => {
   await pool?.end();
@@ -241,6 +245,97 @@ describe("PostgresStore", () => {
     expect((await store.getRun({ ...key, tenant: "default" }))?.status).toBe(
       "completed",
     );
+  });
+});
+
+describe("PostgresStore idempotency keys", () => {
+  const charge = (
+    runId: string,
+    n: { calls: number },
+    opts: {
+      amount?: number;
+      externalDedup?: boolean;
+      wait?: Promise<void>;
+    } = {},
+  ) =>
+    crukx.workflow("checkout", { runId }, (ctx) =>
+      ctx.step(
+        "charge",
+        {
+          input: { amount: opts.amount ?? 100 },
+          idempotencyKey: "charge:o1",
+          externalDedup: opts.externalDedup ?? false,
+        },
+        async () => {
+          n.calls++;
+          await opts.wait;
+          if (opts.amount === -1) throw new Error("declined");
+          return { id: "ch_1" };
+        },
+      ),
+    );
+
+  it("executes once across runs, refuses a changed input, releases on failure", async () => {
+    const n = { calls: 0 };
+    await expect(charge("r0", n, { amount: -1 })).rejects.toThrow("declined");
+    expect(await charge("r1", n)).toEqual({ id: "ch_1" });
+    expect(await charge("r2", n)).toEqual({ id: "ch_1" });
+    await expect(charge("r3", n, { amount: 5 })).rejects.toThrow(
+      IdempotencyConflictError,
+    );
+    expect(n.calls).toBe(2);
+    const step = (await crukx.getRun("checkout", "r2"))?.steps[0];
+    expect(step?.sideEffect).toBe("reuse-result");
+  });
+
+  it("a live holder makes others fail fast; a dead one is taken over only when declared", async () => {
+    const n = { calls: 0 };
+    const g = gate();
+    const first = charge("r1", n, { wait: g.opened });
+    await expect.poll(() => n.calls).toBe(1);
+    await expect(charge("r2", n)).rejects.toThrow(IdempotencyKeyInUseError);
+    // Stand in for the holder dying: its lease expires.
+    await sql("UPDATE crukx_runs SET lease_expires = 0 WHERE run_id = 'r1'");
+    await expect(charge("r2", n)).rejects.toThrow(SideEffectUncertainError);
+    expect(await charge("r2", n, { externalDedup: true })).toEqual({
+      id: "ch_1",
+    });
+    expect(n.calls).toBe(2);
+    g.release();
+    // The old holder lost the key: it may not record its result.
+    await expect(first).rejects.toThrow(LeaseLostError);
+    expect(await charge("r4", n)).toEqual({ id: "ch_1" });
+    expect(n.calls).toBe(2);
+  });
+
+  it("exactly one of many simultaneous runs claims a key", async () => {
+    const n = { calls: 0 };
+    const g = gate();
+    const all = Promise.allSettled(
+      Array.from({ length: 8 }, (_, i) =>
+        charge(`p${i}`, n, { wait: g.opened }),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 200));
+    g.release();
+    const results = await all;
+    expect(n.calls).toBe(1);
+    const failed = results.filter((r) => r.status === "rejected");
+    expect(failed).toHaveLength(7);
+    for (const f of failed)
+      expect((f as PromiseRejectedResult).reason).toBeInstanceOf(
+        IdempotencyKeyInUseError,
+      );
+  });
+
+  it("a claim from an execution that lost its lease is refused", async () => {
+    const k = { ...key, tenant: "default" };
+    await store.acquireRun(k, "me", 30_000);
+    await expect(
+      store.claimIdempotencyKey(k, "someone-else", "s", "k", "h", {
+        takeOver: false,
+      }),
+    ).rejects.toThrow(LeaseLostError);
   });
 });
 
