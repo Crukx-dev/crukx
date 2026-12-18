@@ -26,7 +26,7 @@ export interface PostgresClient {
   ): PromiseLike<{ rows: PgRow[] } | PgRow[]>;
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 /**
  * One DO block, so it is a single atomic statement on every driver (including Neon over HTTP).
@@ -73,6 +73,8 @@ BEGIN
     PRIMARY KEY (tenant, key),
     CHECK (status <> 'completed' OR (output IS NOT NULL AND output_hash IS NOT NULL))
   );
+  ALTER TABLE crukx_steps
+    ADD COLUMN IF NOT EXISTS fatal BOOLEAN NOT NULL DEFAULT FALSE;
   INSERT INTO crukx_schema (version) VALUES (${SCHEMA_VERSION}) ON CONFLICT DO NOTHING;
 END
 $crukx$`;
@@ -283,8 +285,12 @@ export class PostgresStore implements Store {
     durationMs: number,
     usage: Usage | null,
     idempotencyKey?: string,
+    fatal = false,
   ) {
     const idem = idempotencyKey !== undefined;
+    // $6=name, $7=error, $8=durationMs, $9=usage; idempotencyKey (when present) is $10,
+    // and fatal is $10 when not idem, $11 when idem.
+    const fatalPos = idem ? 11 : 10;
     await this.#fenced(
       key,
       owner,
@@ -297,7 +303,7 @@ export class PostgresStore implements Store {
           : ""
       }
        UPDATE crukx_steps SET status = 'failed', error = $7, duration_ms = $8::bigint,
-         usage = $9, finished_at = ${NOW}
+         usage = $9, finished_at = ${NOW}, fatal = $${fatalPos}::boolean
        WHERE ${KEY} AND name = $6 AND status = 'running' AND EXISTS (SELECT 1 FROM lease)
        RETURNING 1 AS ok`,
       [
@@ -306,6 +312,7 @@ export class PostgresStore implements Store {
         durationMs,
         json(usage),
         ...(idem ? [idempotencyKey] : []),
+        fatal,
       ],
     );
   }

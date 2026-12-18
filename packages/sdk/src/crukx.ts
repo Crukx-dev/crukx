@@ -4,6 +4,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import {
   DuplicateStepError,
+  FatalStepError,
   IdempotencyConflictError,
   IdempotencyKeyInUseError,
   IntegrityError,
@@ -273,6 +274,11 @@ export class Crukx {
     );
 
     const prev = await this.#store.getStep(key, name);
+    // A fatally failed step (poison pill) is never re-executed on resume: re-throw so the
+    // workflow fails fast instead of blindly repeating a doomed step.
+    if (prev && prev.status === "failed" && prev.fatal) {
+      throw new FatalStepError(name, prev.error ?? "unknown");
+    }
     if (prev && sideEffect !== "execute-again") {
       if (prev.status === "completed" && prev.inputHash === inputHash) {
         return this.#reuse<T>(key, prev, key.runId);
@@ -328,6 +334,7 @@ export class Crukx {
             usage: claim.usage,
             startedAt: claim.startedAt,
             finishedAt: claim.finishedAt,
+            fatal: false,
           };
           verify(rec);
           await this.#store.copyStep(key, owner, rec);
@@ -374,6 +381,7 @@ export class Crukx {
     } catch (e) {
       const durationMs = Math.round(performance.now() - t0);
       const error = message(e);
+      const isFatal = e instanceof FatalStepError;
       // The effect of a "reuse-result" step already happened if fn returned; its result just
       // could not be stored. Leave the step "running" so a rerun raises
       // SideEffectUncertainError instead of repeating the effect.
@@ -386,6 +394,7 @@ export class Crukx {
           durationMs,
           usage,
           idemKey,
+          isFatal,
         );
       }
       await this.#emit({

@@ -15,6 +15,7 @@ import {
   SqliteStore,
   type Store,
 } from "../src/index.js";
+import { sha256 } from "../src/json.js";
 
 const tmpDir = () => mkdtempSync(join(tmpdir(), "crukx-"));
 const tmpDb = () => join(tmpDir(), "state.db");
@@ -311,17 +312,53 @@ describe("externalDedup", () => {
 });
 
 describe("schema", () => {
+  const V1_SCHEMA = `
+    CREATE TABLE runs (
+      tenant TEXT NOT NULL, workflow TEXT NOT NULL, version TEXT NOT NULL, run_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('running','completed','failed')),
+      lease_owner TEXT, lease_expires INTEGER,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, error TEXT,
+      PRIMARY KEY (tenant, workflow, version, run_id)
+    );
+    CREATE TABLE steps (
+      tenant TEXT NOT NULL, workflow TEXT NOT NULL, version TEXT NOT NULL, run_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('running','completed','failed')),
+      input_hash TEXT NOT NULL, side_effect TEXT,
+      output TEXT, output_hash TEXT, error TEXT,
+      attempts INTEGER NOT NULL, duration_ms INTEGER, usage TEXT,
+      started_at INTEGER NOT NULL, finished_at INTEGER,
+      PRIMARY KEY (tenant, workflow, version, run_id, name),
+      CHECK (status <> 'completed' OR (output IS NOT NULL AND output_hash IS NOT NULL))
+    );
+    CREATE TABLE events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant TEXT NOT NULL, workflow TEXT NOT NULL, version TEXT NOT NULL, run_id TEXT NOT NULL,
+      type TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL
+    );
+    CREATE INDEX events_run ON events (tenant, workflow, version, run_id, id);
+  `;
+
   it("upgrades a v1 state db in place and still inspects one read-only", async () => {
     const dbPath = tmpDb();
-    const c = new Crukx({ dbPath });
-    await c.workflow("wf", { runId: "r" }, (ctx) =>
-      ctx.step("a", {}, async () => 1),
-    );
-    c.close();
+    const now = Date.now();
+    const output = '{"value":1}';
+    // Build a genuine v1 db: runs/steps/events only, no `fatal` column, user_version 1.
     const db = new DatabaseSync(dbPath);
-    db.exec("DROP TABLE idempotency_keys; PRAGMA user_version = 1");
+    db.exec(V1_SCHEMA);
+    db.exec("PRAGMA user_version = 1");
+    db.exec(
+      `INSERT INTO runs VALUES ('default','wf','0','r','completed',NULL,NULL,${now},${now},NULL)`,
+    );
+    db.exec(
+      `INSERT INTO steps (tenant,workflow,version,run_id,name,status,input_hash,side_effect,output,output_hash,error,attempts,duration_ms,usage,started_at,finished_at)
+       VALUES ('default','wf','0','r','a','completed','x',NULL,'${JSON.stringify(output)}','${sha256(
+         output,
+       )}',NULL,1,5,NULL,${now},${now})`,
+    );
     db.close();
 
+    // Read-only inspect works on v1 (needs only runs/steps/events).
     const ro = new SqliteStore(dbPath, { readOnly: true });
     expect(
       await ro.getRun({
@@ -333,14 +370,22 @@ describe("schema", () => {
     ).toMatchObject({ status: "completed" });
     ro.close();
 
+    // Upgrading applies migrations 2 and 3, adding the fatal column and user_version 3.
     const up = new Crukx({ dbPath });
     const calls: string[] = [];
     await checkout(up, calls)("r1");
     up.close();
     const check = new DatabaseSync(dbPath);
     expect(check.prepare("PRAGMA user_version").get()).toEqual({
-      user_version: 2,
+      user_version: 3,
     });
+    // The fatal column now exists and defaults to 0 for existing steps.
+    const col = check
+      .prepare(
+        `SELECT type FROM pragma_table_info('steps') WHERE name = 'fatal'`,
+      )
+      .get();
+    expect(col).toBeDefined();
     check.close();
   });
 });

@@ -100,3 +100,22 @@ export class InvalidArgumentError extends CrukxError {
     super("INVALID_ARGUMENT", message);
   }
 }
+
+/**
+ * The step failed for a reason that will not change on retry (a poison pill: bad
+ * configuration, missing permanent resource, unrecoverable data). The step is marked
+ * fatally failed, and resume will NOT re-execute it: instead the recorded error is
+ * re-thrown so the workflow fails fast rather than blindly repeating a doomed step.
+ * Wrap the original error: `throw new FatalStepError("charge", cause)`.
+ */
+export class FatalStepError extends CrukxError {
+  readonly step: string;
+  readonly reason: unknown;
+  constructor(step: string, reason: unknown) {
+    const reasonMessage =
+      reason instanceof Error ? reason.message : String(reason);
+    super("FATAL_STEP", `step "${step}" failed fatally: ${reasonMessage}`);
+    this.step = step;
+    this.reason = reason;
+  }
+}

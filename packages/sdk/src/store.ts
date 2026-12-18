@@ -45,6 +45,8 @@ export interface StepRecord {
   usage: Usage | null;
   startedAt: number;
   finishedAt: number | null;
+  /** The step failed fatally (poison pill); resume must not re-execute it. */
+  fatal: boolean;
 }
 
 export type CrukxEvent = RunKey & {
@@ -148,6 +150,7 @@ export interface Store {
     durationMs: number,
     usage: Usage | null,
     idempotencyKey?: string,
+    fatal?: boolean,
   ): Promise<void>;
   /**
    * Optional: needed only for steps that set `idempotencyKey`. Atomically claim a
@@ -181,7 +184,7 @@ export interface Store {
   close(): void;
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 /** How long to wait for another process's lock. */
 const BUSY_MS = 5000;
 
@@ -224,6 +227,9 @@ const MIGRATIONS: Record<number, string> = {
       PRIMARY KEY (tenant, key),
       CHECK (status <> 'completed' OR (output IS NOT NULL AND output_hash IS NOT NULL))
     );
+  `,
+  3: `
+    ALTER TABLE steps ADD COLUMN fatal INTEGER NOT NULL DEFAULT 0;
   `,
 };
 
@@ -499,6 +505,7 @@ export class SqliteStore implements Store {
     durationMs: number,
     usage: Usage | null,
     idempotencyKey?: string,
+    fatal = false,
   ) {
     this.#fenced(key, owner, () => {
       if (idempotencyKey !== undefined) {
@@ -510,7 +517,7 @@ export class SqliteStore implements Store {
       }
       this.#db
         .prepare(
-          `UPDATE steps SET status = 'failed', error = ?, duration_ms = ?, usage = ?, finished_at = ?
+          `UPDATE steps SET status = 'failed', error = ?, duration_ms = ?, usage = ?, finished_at = ?, fatal = ?
            WHERE ${KEY_WHERE} AND name = ? AND status = 'running'`,
         )
         .run(
@@ -518,6 +525,7 @@ export class SqliteStore implements Store {
           durationMs,
           usage && JSON.stringify(usage),
           Date.now(),
+          fatal ? 1 : 0,
           ...k(key),
           name,
         );
@@ -754,6 +762,7 @@ export function toStep(r: Row): StepRecord {
     usage: r.usage ? (JSON.parse(r.usage as string) as Usage) : null,
     startedAt: Number(r.started_at),
     finishedAt: num(r.finished_at),
+    fatal: Boolean(Number(r.fatal ?? 0)),
   };
 }
 
