@@ -1,7 +1,14 @@
 {
   "$schema": "https://biomejs.dev/schemas/1.9.4/schema.json",
   "files": {
-    "ignore": ["**/dist", "**/node_modules", "**/.crukx", "**/.next"]
+    "ignore": [
+      "**/dist",
+      "**/node_modules",
+      "**/.crukx",
+      "**/.next",
+      "**/.venv",
+      "**/.*_cache"
+    ]
   },
   "formatter": { "indentStyle": "space", "indentWidth": 2, "lineWidth": 80 },
   "linter": { "enabled": true, "rules": { "recommended": true } },

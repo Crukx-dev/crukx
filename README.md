@@ -174,6 +174,13 @@ An interrupted run can be resumed once its lease expires (30 s); until then a re
 To keep state elsewhere, implement the `Store` interface; see
 [Writing a store](https://github.com/Crukx-dev/crukx/blob/main/docs/contracts.md#writing-a-store).
 
+## Other languages: Python and the HTTP gateway
+
+`crukx-python/` is a Python client with the same engine and state format (a run started in
+Node resumes in Python, and back). For Go, Rust or anything else, `npx crukx serve` runs an
+HTTP gateway (`@crukxdev/sdk/gateway`) that gives the same durable-step semantics over JSON,
+by running this engine: see [docs/gateway.md](docs/gateway.md).
+
 ## Observe
 
 ```ts
