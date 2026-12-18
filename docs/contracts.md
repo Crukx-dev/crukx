@@ -79,13 +79,35 @@ A step's return value must be plain JSON (objects, arrays, strings, finite numbe
 - **At most once per idempotency key; exactly once only with the provider.** A step with `idempotencyKey` executes at most once per key in the tenant, except when re-executed under `externalDedup`. An effect is exactly-once only when the provider deduplicates by `s.idempotencyKey`. Without `idempotencyKey`, `s.idempotencyKey` is stable for the same run, step and input hash, and changes when the input changes.
 - Tenants never share keys.
 
-## Storage adapter
+## Storage
 
-`Store` interface in `packages/sdk/src/store.ts`. Implementations: `SqliteStore` (local, `node:sqlite`, Node >= 22.13). `PostgresStore` (`packages/sdk/src/postgres.ts`; serverless and multi-machine; any driver with `query(text, params)`).
+`Crukx` reads and writes state only through the `Store` interface (`packages/sdk/src/store.ts`), passed as the `store` option. Implementations:
 
-`claimIdempotencyKey` is optional on `Store`; a store without it refuses steps with `idempotencyKey` (`InvalidArgumentError`).
+- `SqliteStore` — the default: a local file (`node:sqlite`, Node >= 22.13). One machine.
+- `PostgresStore` (`packages/sdk/src/postgres.ts`) — shared storage for serverless and multi-machine use, on any driver with `query(text, params)`: a `pg` Pool, Neon's `neon()` or Pool, postgres.js via `{ query: (t, p) => sql.unsafe(t, p) }`.
+- `postgresStore(connectionString, { max?, onPoolError? })` from **`@crukxdev/sdk/pg`** — a `PostgresStore` on a `pg` Pool it creates and owns. Needs `pg` (an optional peer dependency); only this entry point loads it, so `@crukxdev/sdk` stays dependency-free and bundlers never look for `pg` otherwise. Idle connection failures go to `onPoolError` (default: logged) instead of crashing the process. `store.close()` ends the pool, once; later calls do nothing.
 
-`PostgresStore` specifics: `migrate()` creates `crukx_runs`, `crukx_steps`, `crukx_events`, `crukx_idempotency_keys` and `crukx_schema`; every write is one statement fenced on the lease; leases use the database clock; a lease is never taken over early because its owner looks dead, only when it expires; the caller owns the driver and `close()` does not end it.
+`PostgresStore` specifics: `migrate()` (once per deploy) creates `crukx_runs`, `crukx_steps`, `crukx_events`, `crukx_idempotency_keys` and `crukx_schema`; every write is one statement fenced on the lease; leases use the database clock; a lease is never taken over early because its owner looks dead, only when it expires; `close()` ends a client only if `postgresStore` created it.
+
+### Multiple machines
+
+Point every instance at the same Postgres database. Run keys are shared by every machine, so the same `runId` (within its tenant, workflow and version) on another machine resumes the same run.
+
+- One live execution per run: a second machine gets `RunInProgressError` while the lease is live (heartbeat every 10 s, expiry after 30 s without one).
+- A machine that dies mid-run keeps its lease until it expires; then any machine takes over. Completed steps are reused, interrupted ones executed again, `fatal` ones re-thrown, and an interrupted `"reuse-result"` side effect raises `SideEffectUncertainError` (or is retried under `externalDedup`). Idempotency keys are shared by all machines of the tenant.
+- Proven with real processes killed mid-step against a real server (`tests/distributed.test.ts`, `tests/postgres.test.ts`; CI runs them on Postgres 17).
+
+### Writing a store
+
+Implement `Store` to keep state in another database (DynamoDB, an existing operational DB, ...). `tests/custom-store.test.ts` holds a complete in-memory example used end to end. A store must guarantee:
+
+- **Leases:** `acquireRun` gives one live owner per run key (`RunInProgressError` otherwise) and creates the run if new; `renewLease` returns false once the lease is lost.
+- **Fencing:** every write after `acquireRun` (`finishRun`, `startStep`, `completeStep`, `failStep`, `copyStep`, `claimIdempotencyKey`) checks that `owner` still holds the lease, atomically with the write, and throws `LeaseLostError` otherwise. An execution that was taken over can never record results.
+- **Atomic steps:** `completeStep` writes status, output and output hash together; failed or interrupted steps are never recorded as completed. `startStep` clears the previous result and `fatal`, and returns the attempt number.
+- **Exact values:** `output` is returned byte-identical (no JSON re-encoding): it is checked against `outputHash`, and a mismatch raises `IntegrityError`.
+- **Optional methods:** `claimIdempotencyKey` (needed for `idempotencyKey` steps); `purgeCompletedRunsOlderThan` and `evictOldestCompletedRun` (needed for `retentionDays`); `usedBytes` (needed for `maxSizeBytes`); `compact`. A missing one makes the option that needs it throw `InvalidArgumentError`.
+
+`recordEvent` and `listEvents` are telemetry: a failing `recordEvent` is logged and never fails a workflow.
 
 ## Events
 
@@ -95,6 +117,7 @@ Errors added with idempotency keys: `IdempotencyConflictError` (`IDEMPOTENCY_CON
 
 ## Changelog
 
+- 2026-12-18: storage. `postgresStore(connectionString, { max?, onPoolError? })` in the new entry point `@crukxdev/sdk/pg` builds a `PostgresStore` on a `pg` Pool it owns; `pg` is an optional peer dependency. `PostgresStore` takes an optional second argument `{ onClose }`, run once by `close()`. Documented the `Store` contract for custom stores and multi-machine use on shared Postgres (see Storage). Additive: no schema change.
 - 2026-12-18: per-step `timeoutMs` (0 to 2147483647; 0 or undefined: none) and `s.signal`. When fn does not settle in time, `s.signal` is aborted and the step throws `StepTimeoutError` (`STEP_TIMEOUT`), so the run fails and can be resumed instead of hanging with a live lease. fn cannot be stopped; pass `s.signal` to what it awaits (`generateTextStep` does, and takes `timeoutMs`). A timed-out step is marked failed and executes again on resume, with a fresh timeout, except a `"reuse-result"` side effect: it may still complete, so it stays `running` and keeps its idempotency key (rule 8 applies: `SideEffectUncertainError`, or re-execution with `externalDedup`). Additive: no schema change.
 - 2026-12-18: explicit error taxonomy. A step that throws `FatalStepError` (`FATAL_STEP`; also any error whose `code` is `"FATAL_STEP"`) is recorded as failed with `fatal`. While its input hash (input and step version) is unchanged, resume re-throws the recorded `FatalStepError` with its original message and does not call fn; changing either executes it again. Other failures are retryable and executed again on resume, as before. `steps`/`crukx_steps` gain a `fatal` column (storage schema v3). **Migration:** SQLite state files upgrade in place on first open; on Postgres run `store.migrate()` before deploying.
 - 2026-12-18: retention. `CrukxOptions.retentionDays` deletes the tenant's completed runs (with steps and events) last updated more than N days ago; `maxSizeBytes` (SqliteStore only) deletes the tenant's least recently updated completed runs while the database's used bytes exceed the cap, then compacts the file. Both run at the start of every workflow, before its lease is taken; 0 or undefined disables them; other non-positive or non-finite values throw `InvalidArgumentError`, as does `maxSizeBytes` with a store that cannot measure itself. Running and failed runs and the idempotency key ledger are never deleted. A deleted run is forgotten: rerunning its runId executes every step again, side effects included, except steps with an `idempotencyKey`. `Store` gains optional `purgeCompletedRunsOlderThan(tenant, maxAgeMs)`, `evictOldestCompletedRun(tenant)`, `usedBytes()` and `compact()`. Additive: no schema change.

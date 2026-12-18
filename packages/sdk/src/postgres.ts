@@ -130,13 +130,16 @@ const text = (s: string) => s.replaceAll("\0", "");
 /**
  * Durable store on Postgres (Neon, Supabase, RDS...) for serverless and multi-machine use.
  * Every operation is a single statement, so it works over HTTP drivers and transaction poolers.
- * Run `migrate()` once per deploy. The caller owns the client: `close()` does not end it.
+ * Run `migrate()` once per deploy. The caller owns the client: `close()` does not end it, unless
+ * the store came from `postgresStore` (`@crukxdev/sdk/pg`).
  */
 export class PostgresStore implements Store {
   readonly #client: PostgresClient;
+  #onClose: (() => void) | undefined;
 
-  constructor(client: PostgresClient) {
+  constructor(client: PostgresClient, options?: { onClose?: () => void }) {
     this.#client = client;
+    this.#onClose = options?.onClose;
   }
 
   async #rows(sql: string, params: unknown[] = []): Promise<PgRow[]> {
@@ -460,6 +463,13 @@ export class PostgresStore implements Store {
     return rows.length > 0;
   }
 
-  /** No-op: end the pool you passed in yourself. */
-  close() {}
+  /**
+   * Runs `onClose` (given by `postgresStore` from `@crukxdev/sdk/pg`, which ends its own
+   * pool) once. A store wrapping a client you created leaves it open: end it yourself.
+   */
+  close() {
+    const onClose = this.#onClose;
+    this.#onClose = undefined;
+    onClose?.();
+  }
 }
