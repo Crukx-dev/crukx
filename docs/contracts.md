@@ -87,6 +87,24 @@ A step's return value must be plain JSON (objects, arrays, strings, finite numbe
 
 `PostgresStore` specifics: `migrate()` creates `crukx_runs`, `crukx_steps`, `crukx_events`, `crukx_idempotency_keys` and `crukx_schema`; every write is one statement fenced on the lease; leases use the database clock; a lease is never taken over early because its owner looks dead, only when it expires; the caller owns the driver and `close()` does not end it.
 
+### Postgres from a connection string
+
+`postgresStore(connectionString, { max? })` (`packages/sdk/src/postgres.ts`, also exported from `@crukxdev/sdk`) builds a `PostgresStore` backed by a `pg` connection pool from a Postgres connection string. `pg` is loaded lazily, so the rest of `@crukxdev/sdk` stays dependency-free. Run `store.migrate()` once per deploy, and call `store.close()` to end the pool:
+
+```ts
+import { Crukx } from "@crukxdev/sdk";
+import { postgresStore } from "@crukxdev/sdk";
+
+const store = await postgresStore(
+  "postgres://postgres:test@localhost:5432/crukx",
+  { max: 10 },
+);
+await store.migrate();
+const crukx = new Crukx({ store, tenant: "acme" });
+```
+
+Because Postgres is shared storage, it is what you use for multi-machine and serverless deployments: many `Crukx` instances on different machines point at the same database, lease runs, and resume each other's work. Postgres cannot measure its own stored size, so `maxSizeBytes` is a `SqliteStore`-only option; `retentionDays` works with any store that implements `purgeCompletedRunsOlderThan`.
+
 ## Events
 
 `run.started`, `step.executed`, `step.reused`, `step.failed`, `run.completed`, `run.failed` — each with tenant, workflow, version, runId, timestamp; step events carry `durationMs` and `usage` (tokens, cost) where reported. `step.reused` carries the original execution's duration and usage as `avoided`.
@@ -95,6 +113,7 @@ Errors added with idempotency keys: `IdempotencyConflictError` (`IDEMPOTENCY_CON
 
 ## Changelog
 
+- 2026-12-18: documented Postgres adapter. `postgresStore(connectionString, { max? })` builds a `PostgresStore` backed by a `pg` connection pool from a Postgres connection string (`pg` loaded lazily; the core SDK stays dependency-free). Run `store.migrate()` once per deploy; `store.close()` ends the pool. `PostgresStore` keeps its existing behavior: schema migrations, lease-fenced single-statement writes, database-clock leases. Additive: no schema change.
 - 2026-12-18: per-step `timeoutMs` (0 to 2147483647; 0 or undefined: none) and `s.signal`. When fn does not settle in time, `s.signal` is aborted and the step throws `StepTimeoutError` (`STEP_TIMEOUT`), so the run fails and can be resumed instead of hanging with a live lease. fn cannot be stopped; pass `s.signal` to what it awaits (`generateTextStep` does, and takes `timeoutMs`). A timed-out step is marked failed and executes again on resume, with a fresh timeout, except a `"reuse-result"` side effect: it may still complete, so it stays `running` and keeps its idempotency key (rule 8 applies: `SideEffectUncertainError`, or re-execution with `externalDedup`). Additive: no schema change.
 - 2026-12-18: explicit error taxonomy. A step that throws `FatalStepError` (`FATAL_STEP`; also any error whose `code` is `"FATAL_STEP"`) is recorded as failed with `fatal`. While its input hash (input and step version) is unchanged, resume re-throws the recorded `FatalStepError` with its original message and does not call fn; changing either executes it again. Other failures are retryable and executed again on resume, as before. `steps`/`crukx_steps` gain a `fatal` column (storage schema v3). **Migration:** SQLite state files upgrade in place on first open; on Postgres run `store.migrate()` before deploying.
 - 2026-12-18: retention. `CrukxOptions.retentionDays` deletes the tenant's completed runs (with steps and events) last updated more than N days ago; `maxSizeBytes` (SqliteStore only) deletes the tenant's least recently updated completed runs while the database's used bytes exceed the cap, then compacts the file. Both run at the start of every workflow, before its lease is taken; 0 or undefined disables them; other non-positive or non-finite values throw `InvalidArgumentError`, as does `maxSizeBytes` with a store that cannot measure itself. Running and failed runs and the idempotency key ledger are never deleted. A deleted run is forgotten: rerunning its runId executes every step again, side effects included, except steps with an `idempotencyKey`. `Store` gains optional `purgeCompletedRunsOlderThan(tenant, maxAgeMs)`, `evictOldestCompletedRun(tenant)`, `usedBytes()` and `compact()`. Additive: no schema change.

@@ -134,9 +134,11 @@ const text = (s: string) => s.replaceAll("\0", "");
  */
 export class PostgresStore implements Store {
   readonly #client: PostgresClient;
+  readonly #onClose?: () => void;
 
-  constructor(client: PostgresClient) {
+  constructor(client: PostgresClient, options?: { onClose?: () => void }) {
     this.#client = client;
+    this.#onClose = options?.onClose;
   }
 
   async #rows(sql: string, params: unknown[] = []): Promise<PgRow[]> {
@@ -460,6 +462,43 @@ export class PostgresStore implements Store {
     return rows.length > 0;
   }
 
-  /** No-op: end the pool you passed in yourself. */
-  close() {}
+  /**
+   * Close the store and end the connection pool, when this store owns one. Stores created by
+   * `postgresStore` end their pool here; stores wrapping a client you created are unchanged.
+   */
+  close() {
+    this.#onClose?.();
+  }
+}
+
+/**
+ * Build a `PostgresStore` backed by a `pg` connection pool from a connection string.
+ * `pg` is loaded lazily so the rest of `@crukxdev/sdk` stays dependency-free. Run
+ * `store.migrate()` once per deploy. Call `store.close()` to end the pool (serverless
+ * cold starts reuse a warm pool).
+ *
+ * ```ts
+ * import { postgresStore } from "@crukxdev/sdk/pg";
+ * import { Crukx } from "@crukxdev/sdk";
+ *
+ * const store = await postgresStore(
+ *   "postgres://postgres:test@localhost:5432/crukx",
+ *   { max: 10 },
+ * );
+ * await store.migrate();
+ * const crukx = new Crukx({ store, tenant: "acme" });
+ * ```
+ */
+export async function postgresStore(
+  connectionString: string,
+  options: { max?: number } = {},
+): Promise<PostgresStore> {
+  const { Pool } = await import("pg");
+  const pool = new Pool({
+    connectionString,
+    max: options.max ?? 10,
+  });
+  return new PostgresStore(pool, {
+    onClose: () => pool.end(),
+  });
 }
