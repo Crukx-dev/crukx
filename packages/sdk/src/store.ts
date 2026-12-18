@@ -70,11 +70,33 @@ export type CrukxEvent = RunKey & {
     | {
         type: "step.reused";
         step: string;
-        /** Run the result came from: this run, or the `forkFrom` run. */
+        /** Run the result came from: this run, the `forkFrom` run, or the run that completed the step's `idempotencyKey`. */
         fromRunId: string;
         avoided: { durationMs: number | null; usage: Usage | null };
       }
   );
+
+/** Outcome of claiming an idempotency key for one step execution. */
+export type IdempotencyClaim =
+  /** This execution holds the key now and must execute the step. */
+  | { status: "claimed" }
+  /** The effect already completed under this key; its recorded result. */
+  | {
+      status: "completed";
+      runId: string;
+      output: string;
+      outputHash: string;
+      durationMs: number | null;
+      usage: Usage | null;
+      startedAt: number;
+      finishedAt: number | null;
+    }
+  /** The key was used with a different input hash. */
+  | { status: "conflict" }
+  /** A live execution holds the key. */
+  | { status: "in-use"; runId: string }
+  /** A dead execution held the key mid-effect, and takeover was not allowed. */
+  | { status: "uncertain"; runId: string };
 
 /** Persistence for runs, steps and events. All writes after acquireRun are fenced on `owner`. */
 export interface Store {
@@ -103,7 +125,10 @@ export interface Store {
     inputHash: string,
     sideEffect: SideEffectPolicy | null,
   ): Promise<number>;
-  /** Atomically record a completed step: status, output and output hash together. */
+  /**
+   * Atomically record a completed step: status, output and output hash together. With
+   * `idempotencyKey`, the claimed key is completed with the same output in the same write.
+   */
   completeStep(
     key: RunKey,
     owner: string,
@@ -112,7 +137,9 @@ export interface Store {
     outputHash: string,
     durationMs: number,
     usage: Usage | null,
+    idempotencyKey?: string,
   ): Promise<void>;
+  /** With `idempotencyKey`, the claim on it is released in the same write. */
   failStep(
     key: RunKey,
     owner: string,
@@ -120,7 +147,21 @@ export interface Store {
     error: string,
     durationMs: number,
     usage: Usage | null,
+    idempotencyKey?: string,
   ): Promise<void>;
+  /**
+   * Optional: needed only for steps that set `idempotencyKey`. Atomically claim a
+   * tenant-scoped key for this step execution, fenced on the run lease. A key held by a dead
+   * execution that never completed is taken over only when `takeOver` is true.
+   */
+  claimIdempotencyKey?(
+    key: RunKey,
+    owner: string,
+    step: string,
+    idempotencyKey: string,
+    inputHash: string,
+    options: { takeOver: boolean; isOwnerDead: (owner: string) => boolean },
+  ): Promise<IdempotencyClaim>;
   /** Copy a completed step from another run (forkFrom). */
   copyStep(key: RunKey, owner: string, step: StepRecord): Promise<void>;
   recordEvent(event: CrukxEvent): Promise<void>;
@@ -128,7 +169,7 @@ export interface Store {
   close(): void;
 }
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 /** How long to wait for another process's lock. */
 const BUSY_MS = 5000;
 
@@ -159,6 +200,19 @@ const MIGRATIONS: Record<number, string> = {
     );
     CREATE INDEX events_run ON events (tenant, workflow, version, run_id, id);
   `,
+  2: `
+    CREATE TABLE idempotency_keys (
+      tenant TEXT NOT NULL, key TEXT NOT NULL,
+      input_hash TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('running','completed')),
+      owner TEXT NOT NULL,
+      workflow TEXT NOT NULL, version TEXT NOT NULL, run_id TEXT NOT NULL, step TEXT NOT NULL,
+      output TEXT, output_hash TEXT, duration_ms INTEGER, usage TEXT,
+      attempts INTEGER NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER,
+      PRIMARY KEY (tenant, key),
+      CHECK (status <> 'completed' OR (output IS NOT NULL AND output_hash IS NOT NULL))
+    );
+  `,
 };
 
 const KEY_WHERE = "tenant = ? AND workflow = ? AND version = ? AND run_id = ?";
@@ -180,7 +234,8 @@ export class SqliteStore implements Store {
         .get() as {
         user_version: number;
       };
-      if (user_version !== SCHEMA_VERSION) {
+      // Inspecting needs only runs, steps and events, which every schema version has.
+      if (user_version < 1 || user_version > SCHEMA_VERSION) {
         this.#db.close();
         throw new Error(
           `${path} is not a Crukx state db for this SDK (schema v${user_version}, expected v${SCHEMA_VERSION})`,
@@ -380,8 +435,28 @@ export class SqliteStore implements Store {
     outputHash: string,
     durationMs: number,
     usage: Usage | null,
+    idempotencyKey?: string,
   ) {
     this.#fenced(key, owner, () => {
+      if (idempotencyKey !== undefined) {
+        const i = this.#db
+          .prepare(
+            `UPDATE idempotency_keys SET status = 'completed', output = ?, output_hash = ?,
+               duration_ms = ?, usage = ?, finished_at = ?
+             WHERE tenant = ? AND key = ? AND owner = ? AND status = 'running'`,
+          )
+          .run(
+            output,
+            outputHash,
+            durationMs,
+            usage && JSON.stringify(usage),
+            Date.now(),
+            key.tenant,
+            idempotencyKey,
+            owner,
+          );
+        if (i.changes !== 1) throw new LeaseLostError(key.runId);
+      }
       const r = this.#db
         .prepare(
           `UPDATE steps SET status = 'completed', output = ?, output_hash = ?, duration_ms = ?, usage = ?, finished_at = ?
@@ -407,8 +482,16 @@ export class SqliteStore implements Store {
     error: string,
     durationMs: number,
     usage: Usage | null,
+    idempotencyKey?: string,
   ) {
     this.#fenced(key, owner, () => {
+      if (idempotencyKey !== undefined) {
+        this.#db
+          .prepare(
+            "DELETE FROM idempotency_keys WHERE tenant = ? AND key = ? AND owner = ? AND status = 'running'",
+          )
+          .run(key.tenant, idempotencyKey, owner);
+      }
       this.#db
         .prepare(
           `UPDATE steps SET status = 'failed', error = ?, duration_ms = ?, usage = ?, finished_at = ?
@@ -431,12 +514,13 @@ export class SqliteStore implements Store {
         .prepare(
           `INSERT OR REPLACE INTO steps (tenant, workflow, version, run_id, name, status, input_hash, side_effect,
              output, output_hash, error, attempts, duration_ms, usage, started_at, finished_at)
-           VALUES (?, ?, ?, ?, ?, 'completed', ?, NULL, ?, ?, NULL, 0, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?)`,
         )
         .run(
           ...k(key),
           s.name,
           s.inputHash,
+          s.sideEffect,
           s.output,
           s.outputHash,
           s.durationMs,
@@ -444,6 +528,77 @@ export class SqliteStore implements Store {
           s.startedAt,
           s.finishedAt,
         );
+    });
+  }
+
+  async claimIdempotencyKey(
+    key: RunKey,
+    owner: string,
+    step: string,
+    idempotencyKey: string,
+    inputHash: string,
+    options: { takeOver: boolean; isOwnerDead: (owner: string) => boolean },
+  ): Promise<IdempotencyClaim> {
+    const now = Date.now();
+    return this.#fenced(key, owner, () => {
+      const row = this.#db
+        .prepare("SELECT * FROM idempotency_keys WHERE tenant = ? AND key = ?")
+        .get(key.tenant, idempotencyKey) as Row | undefined;
+      if (!row) {
+        this.#db
+          .prepare(
+            `INSERT INTO idempotency_keys (tenant, key, input_hash, status, owner, workflow, version, run_id, step, attempts, started_at)
+             VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, 1, ?)`,
+          )
+          .run(
+            key.tenant,
+            idempotencyKey,
+            inputHash,
+            owner,
+            key.workflow,
+            key.version,
+            key.runId,
+            step,
+            now,
+          );
+        return { status: "claimed" };
+      }
+      if (row.input_hash !== inputHash) return { status: "conflict" };
+      const runId = row.run_id as string;
+      if (row.status === "completed") return toCompletedClaim(row);
+      const holder = row.owner as string;
+      const run = this.#db
+        .prepare(
+          `SELECT lease_owner, lease_expires FROM runs WHERE ${KEY_WHERE}`,
+        )
+        .get(
+          key.tenant,
+          row.workflow as string,
+          row.version as string,
+          runId,
+        ) as Row | undefined;
+      const live =
+        run?.lease_owner === holder &&
+        (run.lease_expires as number) > now &&
+        !options.isOwnerDead(holder);
+      if (live) return { status: "in-use", runId };
+      if (!options.takeOver) return { status: "uncertain", runId };
+      this.#db
+        .prepare(
+          `UPDATE idempotency_keys SET owner = ?, workflow = ?, version = ?, run_id = ?, step = ?,
+             attempts = attempts + 1, started_at = ? WHERE tenant = ? AND key = ?`,
+        )
+        .run(
+          owner,
+          key.workflow,
+          key.version,
+          key.runId,
+          step,
+          now,
+          key.tenant,
+          idempotencyKey,
+        );
+      return { status: "claimed" };
     });
   }
 
@@ -496,6 +651,19 @@ export function toStep(r: Row): StepRecord {
     outputHash: r.output_hash as string | null,
     error: r.error as string | null,
     attempts: Number(r.attempts),
+    durationMs: num(r.duration_ms),
+    usage: r.usage ? (JSON.parse(r.usage as string) as Usage) : null,
+    startedAt: Number(r.started_at),
+    finishedAt: num(r.finished_at),
+  };
+}
+
+export function toCompletedClaim(r: Row): IdempotencyClaim {
+  return {
+    status: "completed",
+    runId: r.run_id as string,
+    output: r.output as string,
+    outputHash: r.output_hash as string,
     durationMs: num(r.duration_ms),
     usage: r.usage ? (JSON.parse(r.usage as string) as Usage) : null,
     startedAt: Number(r.started_at),

@@ -2,7 +2,7 @@
 
 > Durable AI workflows for TypeScript (Node >= 22.13). Each completed step is recorded, so a crash, failure or rerun reuses finished LLM and agent work instead of paying for it again. Developer preview.
 
-Use it for two or more expensive steps in sequence. Do not use it for a single model call, cheap deterministic code, or browser and edge runtimes. It does not provide exactly-once external effects.
+Use it for two or more expensive steps in sequence. Do not use it for a single model call, cheap deterministic code, or browser and edge runtimes. External effects happen at most once per `idempotencyKey`, and exactly once only when the provider deduplicates by `s.idempotencyKey` (`externalDedup`).
 
 ## Docs
 

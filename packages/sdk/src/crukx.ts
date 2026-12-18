@@ -4,6 +4,8 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import {
   DuplicateStepError,
+  IdempotencyConflictError,
+  IdempotencyKeyInUseError,
   IntegrityError,
   InvalidArgumentError,
   NonSerializableError,
@@ -53,12 +55,31 @@ export interface StepOptions {
    * Side-effecting steps are never reused from a fork.
    */
   sideEffect?: SideEffectPolicy;
+  /**
+   * A key naming this step's effect in your domain, e.g. `receipt:${orderId}`. Crukx records
+   * the effect under the key, for the whole tenant: once a step with this key completed, any
+   * step with the same key, in any run or workflow, returns the recorded result instead of
+   * executing. Implies `sideEffect: "reuse-result"`. The same key with a different `input`
+   * throws IdempotencyConflictError. `s.idempotencyKey` is then derived from this key, so it
+   * stays the same across runs.
+   */
+  idempotencyKey?: string;
+  /**
+   * Declare that fn passes `s.idempotencyKey` to an API that deduplicates by it (Stripe, most
+   * email APIs). An interrupted execution is then executed again, with the same key, instead
+   * of raising SideEffectUncertainError: the API makes the repeat a no-op. Do not set it for
+   * APIs without that guarantee. Needs `sideEffect: "reuse-result"` or `idempotencyKey`.
+   */
+  externalDedup?: boolean;
 }
 
 export interface StepContext {
   /** 1 on the first execution of this step in this run, 2 on the next, ... */
   attempt: number;
-  /** Stable for this run + step + input: pass it to APIs that deduplicate by idempotency key. */
+  /**
+   * Pass it to APIs that deduplicate by idempotency key. Stable for this run + step + input;
+   * with the `idempotencyKey` option, stable for that key in this tenant, across runs.
+   */
   idempotencyKey: string;
   /** Report provider usage for this execution. Repeated calls are summed. */
   reportUsage(usage: Usage): void;
@@ -178,16 +199,38 @@ export class Crukx {
       throw new InvalidArgumentError(`step "${name}": fn must be a function`);
     if (seen.has(name)) throw new DuplicateStepError(name);
     seen.add(name);
-    const sideEffect = options?.sideEffect ?? null;
+    const idemKey = options?.idempotencyKey;
+    if (idemKey !== undefined)
+      nonEmpty(`step "${name}": idempotencyKey`, idemKey);
+    const externalDedup = options?.externalDedup ?? false;
+    if (typeof externalDedup !== "boolean")
+      throw new InvalidArgumentError(
+        `step "${name}": externalDedup must be a boolean`,
+      );
+    const declared = options?.sideEffect ?? null;
     if (
-      sideEffect !== null &&
-      sideEffect !== "reuse-result" &&
-      sideEffect !== "execute-again"
+      declared !== null &&
+      declared !== "reuse-result" &&
+      declared !== "execute-again"
     ) {
       throw new InvalidArgumentError(
         `step "${name}": sideEffect must be "reuse-result" or "execute-again"`,
       );
     }
+    if (idemKey !== undefined && declared === "execute-again")
+      throw new InvalidArgumentError(
+        `step "${name}": idempotencyKey makes the effect happen once; it cannot be "execute-again"`,
+      );
+    // A key names an effect, so a keyed step is side-effecting.
+    const sideEffect = idemKey !== undefined ? "reuse-result" : declared;
+    if (externalDedup && sideEffect !== "reuse-result")
+      throw new InvalidArgumentError(
+        `step "${name}": externalDedup needs sideEffect "reuse-result" or an idempotencyKey`,
+      );
+    if (idemKey !== undefined && !this.#store.claimIdempotencyKey)
+      throw new InvalidArgumentError(
+        `step "${name}": this store does not support idempotencyKey`,
+      );
     const inputHash = sha256(
       canonicalize({ input: options?.input, version: options?.version }),
     );
@@ -197,7 +240,11 @@ export class Crukx {
       if (prev.status === "completed" && prev.inputHash === inputHash) {
         return this.#reuse<T>(key, prev, key.runId);
       }
-      if (prev.status === "running" && sideEffect === "reuse-result") {
+      if (
+        prev.status === "running" &&
+        sideEffect === "reuse-result" &&
+        !externalDedup
+      ) {
         throw new SideEffectUncertainError(name);
       }
     }
@@ -214,6 +261,44 @@ export class Crukx {
       }
     }
 
+    if (idemKey !== undefined) {
+      const claim = await this.#store.claimIdempotencyKey?.(
+        key,
+        owner,
+        name,
+        idemKey,
+        inputHash,
+        { takeOver: externalDedup, isOwnerDead },
+      );
+      switch (claim?.status) {
+        case "conflict":
+          throw new IdempotencyConflictError(name, idemKey);
+        case "in-use":
+          throw new IdempotencyKeyInUseError(name, idemKey, claim.runId);
+        case "uncertain":
+          throw new SideEffectUncertainError(name);
+        case "completed": {
+          const rec: StepRecord = {
+            name,
+            status: "completed",
+            inputHash,
+            sideEffect,
+            output: claim.output,
+            outputHash: claim.outputHash,
+            error: null,
+            attempts: 0,
+            durationMs: claim.durationMs,
+            usage: claim.usage,
+            startedAt: claim.startedAt,
+            finishedAt: claim.finishedAt,
+          };
+          verify(rec);
+          await this.#store.copyStep(key, owner, rec);
+          return this.#reuse<T>(key, rec, claim.runId);
+        }
+      }
+    }
+
     const attempt = await this.#store.startStep(
       key,
       owner,
@@ -225,14 +310,18 @@ export class Crukx {
     const s: StepContext = {
       attempt,
       idempotencyKey: sha256(
-        canonicalize([
-          key.tenant,
-          key.workflow,
-          key.version,
-          key.runId,
-          name,
-          inputHash,
-        ]),
+        canonicalize(
+          idemKey !== undefined
+            ? [key.tenant, "idempotencyKey", idemKey]
+            : [
+                key.tenant,
+                key.workflow,
+                key.version,
+                key.runId,
+                name,
+                inputHash,
+              ],
+        ),
       ).slice(0, 32),
       reportUsage(u) {
         usage = addUsage(usage, u);
@@ -252,7 +341,15 @@ export class Crukx {
       // could not be stored. Leave the step "running" so a rerun raises
       // SideEffectUncertainError instead of repeating the effect.
       if (!(ran && sideEffect === "reuse-result")) {
-        await this.#store.failStep(key, owner, name, error, durationMs, usage);
+        await this.#store.failStep(
+          key,
+          owner,
+          name,
+          error,
+          durationMs,
+          usage,
+          idemKey,
+        );
       }
       await this.#emit({
         ...key,
@@ -275,6 +372,7 @@ export class Crukx {
       sha256(output),
       durationMs,
       usage,
+      idemKey,
     );
     await this.#emit({
       ...key,
