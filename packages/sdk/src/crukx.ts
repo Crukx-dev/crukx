@@ -11,6 +11,7 @@ import {
   InvalidArgumentError,
   NonSerializableError,
   SideEffectUncertainError,
+  StepTimeoutError,
 } from "./errors.js";
 import { canonicalize, sha256 } from "./json.js";
 import {
@@ -83,6 +84,13 @@ export interface StepOptions {
    * APIs without that guarantee. Needs `sideEffect: "reuse-result"` or `idempotencyKey`.
    */
   externalDedup?: boolean;
+  /**
+   * Per-step timeout in milliseconds. If the step's fn does not settle within this
+   * time, the step is marked failed with a StepTimeoutError so resume can proceed
+   * past it instead of being blocked forever on a hung step. 0 or undefined means
+   * no timeout (a step can still hang the run).
+   */
+  timeoutMs?: number;
 }
 
 export interface StepContext {
@@ -375,7 +383,9 @@ export class Crukx {
     let output: string;
     let ran = false;
     try {
-      const value = await fn(s);
+      const value = await this.#runWithTimeout(name, options?.timeoutMs, () =>
+        fn(s),
+      );
       ran = true;
       output = canonicalize({ value });
     } catch (e) {
@@ -459,6 +469,32 @@ export class Crukx {
       steps: await this.#store.listSteps(key),
       events: await this.#store.listEvents(key),
     };
+  }
+
+  /**
+   * Run `fn`, rejecting with StepTimeoutError if it does not settle within
+   * `timeoutMs`. The underlying promise cannot be cancelled in JavaScript, so a
+   * hung fn may keep running in the background; its result is discarded and the
+   * step is marked failed so resume can proceed past it.
+   */
+  async #runWithTimeout<T>(
+    name: string,
+    timeoutMs: number | undefined,
+    fn: () => Promise<T> | T,
+  ): Promise<T> {
+    if (!timeoutMs || timeoutMs <= 0) return fn();
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new StepTimeoutError(name, timeoutMs)),
+        timeoutMs,
+      );
+    });
+    try {
+      return await Promise.race([Promise.resolve().then(fn), timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   close(): void {

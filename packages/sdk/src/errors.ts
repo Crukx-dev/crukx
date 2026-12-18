@@ -119,3 +119,21 @@ export class FatalStepError extends CrukxError {
     this.reason = reason;
   }
 }
+
+/**
+ * The step did not complete within its per-step `timeoutMs`. The step is marked
+ * failed automatically so resume can proceed past it instead of being blocked
+ * forever on a hung step. A timed-out step is re-executable on resume like any
+ * other failed step (the timeout applies fresh to each attempt).
+ */
+export class StepTimeoutError extends CrukxError {
+  constructor(
+    readonly step: string,
+    readonly timeoutMs: number,
+  ) {
+    super(
+      "STEP_TIMEOUT",
+      `step "${step}" did not complete within ${timeoutMs} ms`,
+    );
+  }
+}
