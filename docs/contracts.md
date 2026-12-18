@@ -92,6 +92,7 @@ Errors added with idempotency keys: `IdempotencyConflictError` (`IDEMPOTENCY_CON
 
 ## Changelog
 
+- 2026-12-18: configurable retention and max-size cap. `CrukxOptions` gains optional `retentionDays` (purge completed runs older than N days) and `maxSizeBytes` (evict oldest completed runs until `.crukx/` is under the cap). Both run on every workflow start and never touch running runs. `Store` gains `purgeCompletedRunsOlderThan`, `directorySize` and `evictOldestCompletedRun`. Additive: no schema change, no migration needed; steps without the options behave as before.
 - 2026-12-18: optional per-step `idempotencyKey` and `externalDedup` (see Reuse rules 9 and Idempotency keys). Storage schema v2: SQLite table `idempotency_keys`, Postgres table `crukx_idempotency_keys`. **Migration:** SQLite state files upgrade in place on first open; on Postgres run `store.migrate()` before deploying. After the upgrade, SDK versions before this one refuse the state ("newer than this SDK"), so upgrade every process sharing a database together. `crukx inspect` (read-only) still reads v1 files. `Store.completeStep` and `Store.failStep` take an optional trailing `idempotencyKey`; `Store.copyStep` now keeps the copied step's `sideEffect`, which is `null` for every forked step, so forking is unchanged. Steps without the new options behave as before.
 
 - 2026-12-10: the package is named `@crukxdev/sdk` (was `@crukx/sdk`, never published). Migration: change the import path; behaviour and stored state are unchanged.

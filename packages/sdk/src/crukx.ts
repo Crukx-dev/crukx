@@ -32,6 +32,17 @@ export interface CrukxOptions {
   tenant?: string;
   /** Called for every run/step event. Exceptions thrown here are logged, never fail the workflow. */
   onEvent?: (event: CrukxEvent) => void;
+  /**
+   * Purge completed runs older than this many days (and their steps/events).
+   * Runs this retention on every workflow start. 0 or undefined disables it.
+   */
+  retentionDays?: number;
+  /**
+   * Max size of the `.crukx/` directory in bytes. When the directory exceeds it,
+   * the oldest completed runs are evicted until it is back under the cap.
+   * 0 or undefined disables it.
+   */
+  maxSizeBytes?: number;
 }
 
 export interface WorkflowOptions {
@@ -118,6 +129,8 @@ export class Crukx {
   readonly #store: Store;
   readonly #tenant: string;
   readonly #onEvent: ((e: CrukxEvent) => void) | undefined;
+  readonly #retentionDays: number | undefined;
+  readonly #maxSizeBytes: number | undefined;
 
   constructor(options: CrukxOptions = {}) {
     this.#tenant = options.tenant ?? "default";
@@ -130,6 +143,8 @@ export class Crukx {
           join(process.cwd(), ".crukx", "state.db"),
       );
     this.#onEvent = options.onEvent;
+    this.#retentionDays = options.retentionDays;
+    this.#maxSizeBytes = options.maxSizeBytes;
   }
 
   async workflow<T>(
@@ -153,6 +168,10 @@ export class Crukx {
 
     const owner = `${MACHINE}:${process.pid}:${randomUUID()}`;
     await this.#store.acquireRun(key, owner, LEASE_TTL_MS, isOwnerDead);
+    // Retention / size-cap maintenance on completed runs (never the current run).
+    await this.#evict().catch((e) => {
+      console.error("[crukx] eviction failed:", e);
+    });
     const seen = new Set<string>();
     const ctx: WorkflowContext = {
       workflow: key.workflow,
@@ -182,6 +201,24 @@ export class Crukx {
       throw e;
     } finally {
       clearInterval(heartbeat);
+    }
+  }
+
+  /** Retention and max-size maintenance on completed runs. Never touches the current run. */
+  async #evict(): Promise<void> {
+    if (this.#retentionDays === undefined && this.#maxSizeBytes === undefined)
+      return;
+    if (this.#retentionDays !== undefined) {
+      const maxAgeMs = this.#retentionDays * 24 * 60 * 60 * 1000;
+      await this.#store.purgeCompletedRunsOlderThan(maxAgeMs);
+    }
+    if (this.#maxSizeBytes !== undefined) {
+      while (true) {
+        const size = await this.#store.directorySize();
+        if (size <= this.#maxSizeBytes) break;
+        const evicted = await this.#store.evictOldestCompletedRun();
+        if (!evicted) break;
+      }
     }
   }
 

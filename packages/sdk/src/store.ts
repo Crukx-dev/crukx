@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { LeaseLostError, RunInProgressError } from "./errors.js";
@@ -166,6 +166,18 @@ export interface Store {
   copyStep(key: RunKey, owner: string, step: StepRecord): Promise<void>;
   recordEvent(event: CrukxEvent): Promise<void>;
   listEvents(key: RunKey): Promise<CrukxEvent[]>;
+  /**
+   * Purge completed runs (and their steps and events) whose `updated_at` is older than
+   * `maxAgeMs`. Returns the number of runs purged. Never touches running runs.
+   */
+  purgeCompletedRunsOlderThan(maxAgeMs: number): Promise<number>;
+  /** Size in bytes of the store's underlying files (0 for in-memory). */
+  directorySize(): Promise<number>;
+  /**
+   * Delete the oldest completed run (by `updated_at`) and its steps and events.
+   * Returns true if a run was deleted, false if none existed.
+   */
+  evictOldestCompletedRun(): Promise<boolean>;
   close(): void;
 }
 
@@ -224,9 +236,13 @@ type Row = Record<string, unknown>;
 /** Local store on SQLite via node:sqlite (no native dependency). Safe across processes (WAL + busy timeout). */
 export class SqliteStore implements Store {
   readonly #db: DatabaseSync;
+  readonly #path: string;
+  readonly #readonly: boolean;
 
   /** `readOnly` opens an existing state db without creating, migrating or locking it. */
   constructor(path: string, options: { readOnly?: boolean } = {}) {
+    this.#path = path;
+    this.#readonly = !!options.readOnly;
     if (options.readOnly) {
       this.#db = new DatabaseSync(path, { readOnly: true });
       const { user_version } = this.#db
@@ -616,6 +632,89 @@ export class SqliteStore implements Store {
         .prepare(`SELECT body FROM events WHERE ${KEY_WHERE} ORDER BY id`)
         .all(...k(key)) as { body: string }[]
     ).map((r) => JSON.parse(r.body) as CrukxEvent);
+  }
+
+  async purgeCompletedRunsOlderThan(maxAgeMs: number): Promise<number> {
+    const cutoff = Date.now() - maxAgeMs;
+    return this.#tx(() => {
+      const rows = this.#db
+        .prepare(
+          `SELECT tenant, workflow, version, run_id FROM runs
+           WHERE status = 'completed' AND updated_at < ?`,
+        )
+        .all(cutoff) as Row[];
+      let purged = 0;
+      for (const row of rows) {
+        const key: RunKey = {
+          tenant: row.tenant as string,
+          workflow: row.workflow as string,
+          version: row.version as string,
+          runId: row.run_id as string,
+        };
+        this.#db
+          .prepare(`DELETE FROM events WHERE ${KEY_WHERE}`)
+          .run(...k(key));
+        this.#db.prepare(`DELETE FROM steps WHERE ${KEY_WHERE}`).run(...k(key));
+        this.#db.prepare(`DELETE FROM runs WHERE ${KEY_WHERE}`).run(...k(key));
+        purged += 1;
+      }
+      return purged;
+    });
+  }
+
+  async directorySize(): Promise<number> {
+    if (this.#readonly) return 0;
+    const path = this.#path;
+    if (path === ":memory:") return 0;
+    let size = 0;
+    for (const suffix of ["", "-wal", "-shm"]) {
+      try {
+        size += this.#statSize(path + suffix);
+      } catch {
+        // file does not exist yet
+      }
+    }
+    return size;
+  }
+
+  async evictOldestCompletedRun(): Promise<boolean> {
+    const evicted = this.#tx(() => {
+      const row = this.#db
+        .prepare(
+          `SELECT tenant, workflow, version, run_id FROM runs
+           WHERE status = 'completed'
+           ORDER BY updated_at ASC LIMIT 1`,
+        )
+        .get() as Row | undefined;
+      if (!row) return false;
+      const key: RunKey = {
+        tenant: row.tenant as string,
+        workflow: row.workflow as string,
+        version: row.version as string,
+        runId: row.run_id as string,
+      };
+      this.#db.prepare(`DELETE FROM events WHERE ${KEY_WHERE}`).run(...k(key));
+      this.#db.prepare(`DELETE FROM steps WHERE ${KEY_WHERE}`).run(...k(key));
+      this.#db.prepare(`DELETE FROM runs WHERE ${KEY_WHERE}`).run(...k(key));
+      return true;
+    });
+    if (evicted && !this.#readonly && this.#path !== ":memory:") {
+      // Reclaim the freed pages so directorySize actually drops.
+      try {
+        this.#db.exec("VACUUM");
+      } catch {
+        // VACUUM can fail under concurrent readers; size reclaim is best-effort.
+      }
+    }
+    return evicted;
+  }
+
+  #statSize(path: string): number {
+    try {
+      return statSync(path).size;
+    } catch {
+      return 0;
+    }
   }
 
   close() {

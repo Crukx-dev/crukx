@@ -405,6 +405,58 @@ export class PostgresStore implements Store {
     return rows.map((r) => JSON.parse(r.body as string) as CrukxEvent);
   }
 
+  async purgeCompletedRunsOlderThan(maxAgeMs: number): Promise<number> {
+    const old = await this.#rows(
+      `SELECT tenant, workflow, version, run_id FROM crukx_runs
+       WHERE status = 'completed' AND updated_at < ${NOW} - $1::bigint`,
+      [maxAgeMs],
+    );
+    for (const r of old) {
+      await this.#rows(
+        "DELETE FROM crukx_events WHERE tenant=$1 AND workflow=$2 AND version=$3 AND run_id=$4",
+        [r.tenant, r.workflow, r.version, r.run_id],
+      );
+      await this.#rows(
+        "DELETE FROM crukx_steps WHERE tenant=$1 AND workflow=$2 AND version=$3 AND run_id=$4",
+        [r.tenant, r.workflow, r.version, r.run_id],
+      );
+    }
+    const deleted = await this.#rows(
+      `DELETE FROM crukx_runs WHERE status = 'completed' AND updated_at < ${NOW} - $1::bigint RETURNING 1`,
+      [maxAgeMs],
+    );
+    return deleted.length;
+  }
+
+  async directorySize(): Promise<number> {
+    // Postgres files are managed by the server; not measurable from here.
+    return 0;
+  }
+
+  async evictOldestCompletedRun(): Promise<boolean> {
+    const [row] = await this.#rows(
+      `WITH del_events AS (
+        DELETE FROM crukx_events e USING crukx_runs r
+        WHERE e.tenant = r.tenant AND e.workflow = r.workflow
+          AND e.version = r.version AND e.run_id = r.run_id
+          AND r.status = 'completed'
+        RETURNING 1
+      ),
+       del_steps AS (
+        DELETE FROM crukx_steps s USING crukx_runs r
+        WHERE s.tenant = r.tenant AND s.workflow = r.workflow
+          AND s.version = r.version AND s.run_id = r.run_id
+          AND r.status = 'completed'
+        RETURNING 1
+      )
+       DELETE FROM crukx_runs
+       WHERE status = 'completed'
+       ORDER BY updated_at ASC LIMIT 1
+       RETURNING 1`,
+    );
+    return row !== undefined;
+  }
+
   /** No-op: end the pool you passed in yourself. */
   close() {}
 }
