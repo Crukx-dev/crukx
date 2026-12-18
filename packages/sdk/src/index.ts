@@ -10,7 +10,6 @@ export {
 export * from "./errors.js";
 export { canonicalize } from "./json.js";
 export { type PostgresClient, PostgresStore } from "./postgres.js";
-export { postgresStore } from "./postgres.js";
 export {
   type CrukxEvent,
   type IdempotencyClaim,

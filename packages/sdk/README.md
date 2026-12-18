@@ -157,8 +157,22 @@ await store.migrate(); // once per deploy; creates crukx_* tables if missing
 const crukx = new Crukx({ store });
 ```
 
+Or let Crukx make and own a `pg` pool (`npm install pg`):
+
+```ts
+import { postgresStore } from "@crukxdev/sdk/pg";
+
+const store = await postgresStore(process.env.DATABASE_URL!, { max: 10 });
+await store.migrate();
+const crukx = new Crukx({ store }); // store.close() ends the pool
+```
+
+Every machine pointed at the same database shares runs: the same `runId` resumes anywhere.
 An interrupted run can be resumed once its lease expires (30 s); until then a rerun throws
 `RunInProgressError`. `crukx inspect` reads local SQLite state only; use `crukx.getRun()` here.
+
+To keep state elsewhere, implement the `Store` interface; see
+[Writing a store](https://github.com/Crukx-dev/crukx/blob/main/docs/contracts.md#writing-a-store).
 
 ## Observe
 

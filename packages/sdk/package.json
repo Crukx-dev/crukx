@@ -25,6 +25,10 @@
     "./ai": {
       "types": "./dist/ai.d.ts",
       "default": "./dist/ai.js"
+    },
+    "./pg": {
+      "types": "./dist/pg.d.ts",
+      "default": "./dist/pg.js"
     }
   },
   "files": ["dist", "README.md"],
@@ -42,6 +46,14 @@
     "agents",
     "cache"
   ],
+  "peerDependencies": {
+    "pg": "^8.11.0"
+  },
+  "peerDependenciesMeta": {
+    "pg": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.3",
     "@types/pg": "^8.23.1",

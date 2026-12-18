@@ -28,6 +28,15 @@ class MemoryStore implements Store {
   private sk(key: RunKey, name: string) {
     return `${this.rk(key)}\0${name}`;
   }
+  /**
+   * Every write after acquireRun checks the caller still holds the lease, so an execution
+   * that was taken over can never record results. A real store must do this check and the
+   * write atomically (one transaction or one conditional statement).
+   */
+  private fence(key: RunKey, owner: string) {
+    if (this.runs.get(this.rk(key))?.leaseOwner !== owner)
+      throw new LeaseLostError(key.runId);
+  }
 
   async acquireRun(
     key: RunKey,
@@ -90,20 +99,28 @@ class MemoryStore implements Store {
     this.runs.set(this.rk(key), rec);
   }
 
+  // Reads return copies: callers must not be able to change stored state.
   async getRun(key: RunKey) {
-    return this.runs.get(this.rk(key)) ?? undefined;
+    const r = this.runs.get(this.rk(key));
+    return r && { ...r };
   }
 
   async getStep(key: RunKey, name: string) {
-    return this.steps.get(this.sk(key, name)) ?? undefined;
+    const s = this.steps.get(this.sk(key, name));
+    return s && { ...s };
   }
 
   async listSteps(key: RunKey) {
     const target = this.rk(key);
     return [...this.stepRunKey.entries()]
       .filter(([sk, k]) => this.rk(k) === target)
-      .map(([sk]) => this.steps.get(sk))
+      .map(([sk]) => this.getStepByKey(sk))
       .filter((s): s is StepRecord => s !== undefined);
+  }
+
+  private getStepByKey(sk: string) {
+    const s = this.steps.get(sk);
+    return s && { ...s };
   }
 
   async startStep(
@@ -113,6 +130,7 @@ class MemoryStore implements Store {
     inputHash: string,
     sideEffect: SideEffectPolicy | null,
   ) {
+    this.fence(key, owner);
     const now = Date.now();
     const existing = this.steps.get(this.sk(key, name));
     const attempts = (existing?.attempts ?? 0) + 1;
@@ -146,6 +164,7 @@ class MemoryStore implements Store {
     usage: Usage | null,
     idempotencyKey?: string,
   ) {
+    this.fence(key, owner);
     const sk = this.sk(key, name);
     const rec = this.steps.get(sk);
     if (!rec || rec.status !== "running") throw new LeaseLostError(key.runId);
@@ -168,6 +187,7 @@ class MemoryStore implements Store {
     idempotencyKey?: string,
     fatal = false,
   ) {
+    this.fence(key, owner);
     const sk = this.sk(key, name);
     const rec = this.steps.get(sk);
     if (!rec || rec.status !== "running") throw new LeaseLostError(key.runId);
@@ -181,6 +201,7 @@ class MemoryStore implements Store {
   }
 
   async copyStep(key: RunKey, owner: string, step: StepRecord) {
+    this.fence(key, owner);
     const sk = this.sk(key, step.name);
     const rec: StepRecord = {
       ...step,
@@ -297,5 +318,27 @@ describe("pluggable storage (custom Store)", () => {
         ctx.step("charge", { idempotencyKey: "k" }, async () => 1),
       ),
     ).rejects.toThrow(/idempotencyKey/);
+  });
+
+  it("an execution that lost its lease cannot write (every write is fenced)", async () => {
+    const store = new MemoryStore();
+    const key = { tenant: "acme", workflow: "wf", version: "0", runId: "r" };
+    await store.acquireRun(key, "old", 0, () => false); // expires at once
+    await store.startStep(key, "old", "s", "h", null);
+    await store.acquireRun(key, "new", 30_000, () => false); // takeover
+    const writes = [
+      store.startStep(key, "old", "t", "h", null),
+      store.completeStep(key, "old", "s", '{"value":1}', "x", 1, null),
+      store.failStep(key, "old", "s", "boom", 1, null),
+      store.finishRun(key, "old", "completed"),
+      store.copyStep(key, "old", {
+        ...(await store.getStep(key, "s")),
+        name: "u",
+      } as StepRecord),
+    ];
+    for (const w of writes) await expect(w).rejects.toThrow(LeaseLostError);
+    expect((await store.listSteps(key)).map((s) => [s.name, s.status])).toEqual(
+      [["s", "running"]],
+    );
   });
 });

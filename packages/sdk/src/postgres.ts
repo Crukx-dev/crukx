@@ -130,11 +130,12 @@ const text = (s: string) => s.replaceAll("\0", "");
 /**
  * Durable store on Postgres (Neon, Supabase, RDS...) for serverless and multi-machine use.
  * Every operation is a single statement, so it works over HTTP drivers and transaction poolers.
- * Run `migrate()` once per deploy. The caller owns the client: `close()` does not end it.
+ * Run `migrate()` once per deploy. The caller owns the client: `close()` does not end it, unless
+ * the store came from `postgresStore` (`@crukxdev/sdk/pg`).
  */
 export class PostgresStore implements Store {
   readonly #client: PostgresClient;
-  readonly #onClose?: () => void;
+  #onClose: (() => void) | undefined;
 
   constructor(client: PostgresClient, options?: { onClose?: () => void }) {
     this.#client = client;
@@ -463,42 +464,12 @@ export class PostgresStore implements Store {
   }
 
   /**
-   * Close the store and end the connection pool, when this store owns one. Stores created by
-   * `postgresStore` end their pool here; stores wrapping a client you created are unchanged.
+   * Runs `onClose` (given by `postgresStore` from `@crukxdev/sdk/pg`, which ends its own
+   * pool) once. A store wrapping a client you created leaves it open: end it yourself.
    */
   close() {
-    this.#onClose?.();
+    const onClose = this.#onClose;
+    this.#onClose = undefined;
+    onClose?.();
   }
-}
-
-/**
- * Build a `PostgresStore` backed by a `pg` connection pool from a connection string.
- * `pg` is loaded lazily so the rest of `@crukxdev/sdk` stays dependency-free. Run
- * `store.migrate()` once per deploy. Call `store.close()` to end the pool (serverless
- * cold starts reuse a warm pool).
- *
- * ```ts
- * import { postgresStore } from "@crukxdev/sdk/pg";
- * import { Crukx } from "@crukxdev/sdk";
- *
- * const store = await postgresStore(
- *   "postgres://postgres:test@localhost:5432/crukx",
- *   { max: 10 },
- * );
- * await store.migrate();
- * const crukx = new Crukx({ store, tenant: "acme" });
- * ```
- */
-export async function postgresStore(
-  connectionString: string,
-  options: { max?: number } = {},
-): Promise<PostgresStore> {
-  const { Pool } = await import("pg");
-  const pool = new Pool({
-    connectionString,
-    max: options.max ?? 10,
-  });
-  return new PostgresStore(pool, {
-    onClose: () => pool.end(),
-  });
 }
