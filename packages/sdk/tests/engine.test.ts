@@ -349,6 +349,11 @@ describe("integrity", () => {
     db.exec("PRAGMA user_version = 99");
     db.close();
     expect(() => new Crukx({ dbPath })).toThrow(/newer than this SDK/);
+    try {
+      new Crukx({ dbPath });
+    } catch (e) {
+      expect((e as { code?: string }).code).toBe("SCHEMA_TOO_NEW");
+    }
   });
 });
 

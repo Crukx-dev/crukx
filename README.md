@@ -8,7 +8,8 @@ a crash, timeout or failed step never makes you pay for finished work again.
 npx crukx init        # or: npm install @crukxdev/sdk
 ```
 
-Requires Node ≥ 22.13. Zero runtime dependencies.
+Requires Node ≥ 22.13. Zero runtime dependencies. Preview, but your stored state and step
+identity are already frozen: see the [stability promise](docs/stability.md).
 
 > npm has `0.1.0-preview.0`. Idempotency keys, step timeouts, fatal errors, retention,
 > `@crukxdev/sdk/pg`, the Python client and the HTTP gateway are on `main` and ship in the next
