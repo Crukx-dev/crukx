@@ -14,6 +14,7 @@ export { type PostgresClient, PostgresStore } from "./postgres.js";
 export {
   type CrukxEvent,
   type IdempotencyClaim,
+  type RunFilter,
   type RunKey,
   type RunRecord,
   type SideEffectPolicy,

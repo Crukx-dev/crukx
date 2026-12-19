@@ -16,6 +16,7 @@ import {
 import { canonicalize, sha256 } from "./json.js";
 import {
   type CrukxEvent,
+  type RunFilter,
   type RunKey,
   type RunRecord,
   type SideEffectPolicy,
@@ -511,6 +512,16 @@ export class Crukx {
       avoided: { durationMs: rec.durationMs, usage: rec.usage },
     });
     return (JSON.parse(output) as { value: T }).value;
+  }
+
+  /**
+   * This tenant's runs, most recently updated first (default: the last 50). Each filter field
+   * given must match. Needs a store with `listRuns` (SqliteStore and PostgresStore have it).
+   */
+  async listRuns(filter: RunFilter = {}): Promise<RunRecord[]> {
+    if (!this.#store.listRuns)
+      throw new InvalidArgumentError("listRuns: this store cannot list runs");
+    return this.#store.listRuns(this.#tenant, filter);
   }
 
   /** Current state of a run: status, every step, and its event history. */

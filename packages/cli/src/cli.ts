@@ -14,11 +14,21 @@ const HELP = `crukx — durable AI workflows
 
 Usage:
   crukx init [--no-install]          set up @crukxdev/sdk in the current project
-  crukx inspect <workflow> <runId> [--version v] [--tenant t] [--db path]
-                                     show a run's steps and status
-  crukx serve [--port 8787] [--host 127.0.0.1] [--tenant t] [--db path]
+  crukx runs [--workflow w] [--status s] [--limit 20] [--json]
+                                     list recent runs, newest first
+  crukx steps <runId> [--workflow w] [--version v] [--json]
+                                     a run's steps: status, time, output size, tokens
+  crukx resume <runId> [--workflow w] [--version v] [-- <command>]
+                                     what a rerun reuses, repeats or refuses; then
+                                     runs <command> with CRUKX_RUN_ID set
+  crukx inspect <workflow> <runId> [--version v]
+                                     a run's steps (stable output for scripts)
+  crukx serve [--port 8787] [--host 127.0.0.1]
                                      HTTP gateway for other languages (docs/gateway.md);
                                      token from $CRUKX_GATEWAY_TOKEN
+
+  Every command but init takes --tenant t (or $CRUKX_TENANT) and --db path (or $CRUKX_DB;
+  default ./.crukx/state.db). runs, steps, resume and inspect only read the file.
   crukx help`;
 
 async function main(argv: string[], cwd = process.cwd()): Promise<number> {
@@ -26,6 +36,16 @@ async function main(argv: string[], cwd = process.cwd()): Promise<number> {
   if (cmd === "init") return init(cwd, !rest.includes("--no-install"));
   if (cmd === "inspect") return inspect(rest, cwd);
   if (cmd === "serve") return serve(rest, cwd);
+  if (cmd === "runs" || cmd === "steps" || cmd === "resume") {
+    const views = await import("./runs.js");
+    try {
+      return await views[cmd](rest, cwd);
+    } catch (e) {
+      if (!(e instanceof views.UsageError)) throw e;
+      console.error(e.message);
+      return 1;
+    }
+  }
   console.log(HELP);
   return cmd === undefined || cmd === "help" || cmd === "--help" ? 0 : 1;
 }

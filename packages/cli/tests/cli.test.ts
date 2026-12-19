@@ -1,11 +1,14 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Crukx } from "@crukxdev/sdk";
+import { pathToFileURL } from "node:url";
+import { Crukx, FatalStepError } from "@crukxdev/sdk";
 import { describe, expect, it } from "vitest";
 
+const require = createRequire(import.meta.url);
 const bin = join(import.meta.dirname, "..", "dist", "cli.js");
 const crukx = (cwd: string, ...args: string[]) => {
   const r = spawnSync(process.execPath, [bin, ...args], {
@@ -167,5 +170,187 @@ describe("crukx serve", () => {
       .catch((e) => e);
     expect(err.code).toBe("SIDE_EFFECT_UNCERTAIN");
     c.close();
+  });
+});
+
+/** A project with: report/doc-1 completed, report/doc-2 failed fatally, billing/doc-2 v3 with an interrupted charge. */
+async function history() {
+  const dir = project();
+  const dbPath = join(dir, ".crukx", "state.db");
+  const c = new Crukx({ dbPath });
+  await c.workflow("report", { runId: "doc-1" }, async (ctx) => {
+    await ctx.step("research", { input: 1 }, () => "x".repeat(3000));
+    return ctx.step("write", { input: 2 }, () => "done");
+  });
+  await new Promise((r) => setTimeout(r, 5));
+  await c
+    .workflow("report", { runId: "doc-2" }, async (ctx) => {
+      await ctx.step("research", { input: 1 }, () => "short");
+      await ctx.step("write", {}, () => {
+        throw new FatalStepError("write", "not a PDF");
+      });
+    })
+    .catch(() => {});
+  await new Promise((r) => setTimeout(r, 5));
+  await c
+    .workflow("billing", { runId: "doc-2", version: "3" }, async (ctx) => {
+      await ctx.step("plain", {}, () => {
+        throw new Error("flaky");
+      });
+    })
+    .catch(() => {});
+  await c
+    .workflow("billing", { runId: "doc-2", version: "3" }, async (ctx) => {
+      await ctx.step("plain", {}, () => 1);
+      await ctx.step(
+        "charge",
+        { sideEffect: "reuse-result", timeoutMs: 10 },
+        () => new Promise((r) => setTimeout(r, 100)),
+      );
+    })
+    .catch(() => {});
+  c.close();
+  return { dir, dbPath };
+}
+
+describe("crukx runs / steps / resume", () => {
+  it("runs lists newest first, filters, and prints JSON, without writing", async () => {
+    const { dir, dbPath } = await history();
+    const before = readFileSync(dbPath);
+    const r = crukx(dir, "runs");
+    expect(r.code).toBe(0);
+    const lines = r.out.trim().split("\n");
+    expect(lines[0]).toMatch(/^STATUS\s+WORKFLOW\s+RUN\s+VERSION\s+STEPS/);
+    expect(lines.slice(1).map((l) => l.split(/\s+/).slice(0, 4))).toEqual([
+      ["failed", "billing", "doc-2", "3"],
+      ["failed", "report", "doc-2", "0"],
+      ["completed", "report", "doc-1", "0"],
+    ]);
+    expect(lines[2]).toContain("1/2 (1 failed)");
+    expect(lines[2]).toContain('step "write" failed fatally: not a PDF');
+
+    const failed = crukx(
+      dir,
+      "runs",
+      "--status",
+      "failed",
+      "--workflow",
+      "report",
+    );
+    expect(failed.out.trim().split("\n").length).toBe(2);
+    const json = JSON.parse(crukx(dir, "runs", "--limit", "1", "--json").out);
+    expect(json).toMatchObject([
+      {
+        workflow: "billing",
+        runId: "doc-2",
+        steps: { total: 2, completed: 1, running: 1 },
+      },
+    ]);
+    expect(readFileSync(dbPath).equals(before)).toBe(true);
+
+    expect(crukx(dir, "runs", "--status", "weird").err).toContain(
+      "--status must be",
+    );
+    expect(crukx(dir, "runs", "--limit", "0").code).toBe(1);
+    expect(crukx(dir, "runs", "--limit").err).toContain(
+      "--limit needs a value",
+    );
+    expect(crukx(dir, "runs", "extra").err).toContain("usage: crukx runs");
+    expect(crukx(dir, "runs", "--tenant", "nobody").out).toContain(
+      "No runs (tenant nobody",
+    );
+    expect(crukx(project(), "runs").err).toContain("No state at");
+  });
+
+  it("steps shows time, output size and marks the slowest and largest", async () => {
+    const { dir } = await history();
+    const r = crukx(dir, "steps", "doc-1");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("report / doc-1  v0  completed");
+    expect(r.out).toMatch(/completed\s+research\s+1\s+\d+ms.*2\.9 KB \*/);
+    expect(r.out).toMatch(/completed\s+write\s+1\s+\d+ms.*\s16 B/);
+    expect(r.out).toContain("* slowest step / largest output");
+
+    const fatal = crukx(dir, "steps", "report", "doc-2");
+    expect(fatal.out).toMatch(/fatal\s+write\s+1/);
+
+    const ambiguous = crukx(dir, "steps", "doc-2");
+    expect(ambiguous.code).toBe(1);
+    expect(ambiguous.err).toContain("add --workflow or --version");
+    expect(ambiguous.err).toContain("billing doc-2  --version 3");
+
+    const json = JSON.parse(
+      crukx(dir, "steps", "doc-2", "--version", "3", "--json").out,
+    );
+    expect(json.run).toMatchObject({ workflow: "billing", version: "3" });
+    expect(
+      json.steps.map((s: { name: string; attempts: number }) => [
+        s.name,
+        s.attempts,
+      ]),
+    ).toEqual([
+      ["plain", 2],
+      ["charge", 1],
+    ]);
+    expect(json.steps[0]).not.toHaveProperty("output");
+    expect(crukx(dir, "steps", "nope").err).toContain("No run nope");
+    expect(crukx(dir, "steps").err).toContain("usage: crukx steps");
+  });
+
+  it("resume explains what a rerun reuses, repeats and refuses", async () => {
+    const { dir } = await history();
+    const fatal = crukx(dir, "resume", "report", "doc-2");
+    expect(fatal.code).toBe(0);
+    expect(fatal.out).toMatch(/reuse\s+research\s+saved result/);
+    expect(fatal.out).toMatch(/refused\s+write\s+failed fatally/);
+    const charge = crukx(dir, "resume", "doc-2", "--workflow", "billing");
+    expect(charge.out).toMatch(/reuse\s+plain/);
+    expect(charge.out).toMatch(/uncertain\s+charge\s+interrupted side effect/);
+    expect(charge.out).toContain(
+      'run your program again with runId "doc-2" and version "3"',
+    );
+    expect(charge.out).toContain(
+      "crukx resume doc-2 --workflow billing --version 3 -- <command>",
+    );
+    expect(crukx(dir, "resume", "doc-1").out).toContain(
+      "Completed: a rerun reuses every step",
+    );
+  });
+
+  it("resume -- <command> runs it with the run's ids and passes its exit code", async () => {
+    const { dir, dbPath } = await history();
+    const script = join(dir, "rerun.mjs");
+    writeFileSync(
+      script,
+      `import { Crukx } from ${JSON.stringify(pathToFileURL(require.resolve("@crukxdev/sdk")).href)};
+const { CRUKX_RUN_ID: runId, CRUKX_WORKFLOW: wf, CRUKX_DB } = process.env;
+console.log("env", wf, runId, CRUKX_DB);
+const c = new Crukx();
+let calls = 0;
+await c.workflow(wf, { runId }, async (ctx) => {
+  await ctx.step("research", { input: 1 }, () => { calls++; return "x"; });
+  return ctx.step("write", { version: "fixed" }, () => { calls++; return "ok"; });
+});
+console.log("executed", calls);
+process.exit(7);
+`,
+    );
+    const r = spawnSync(
+      process.execPath,
+      [bin, "resume", "report", "doc-2", "--", process.execPath, script],
+      {
+        cwd: join(import.meta.dirname, ".."),
+        encoding: "utf8",
+        env: { ...process.env, CRUKX_DB: dbPath },
+      },
+    );
+    expect([r.status, r.stderr]).toEqual([7, ""]);
+    expect(r.stdout).toContain(`env report doc-2 ${dbPath}`);
+    // research reused; the fatal step runs again because its version changed (the fix).
+    expect(r.stdout).toContain("executed 1");
+    expect(
+      crukx(dir, "resume", "report", "doc-2", "--", "no-such-command-crukx")
+        .err,
+    ).toContain("Cannot run no-such-command-crukx");
   });
 });

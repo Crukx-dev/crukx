@@ -1,7 +1,11 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { LeaseLostError, RunInProgressError } from "./errors.js";
+import {
+  InvalidArgumentError,
+  LeaseLostError,
+  RunInProgressError,
+} from "./errors.js";
 
 export interface RunKey {
   tenant: string;
@@ -29,6 +33,39 @@ export interface RunRecord extends RunKey {
   createdAt: number;
   updatedAt: number;
   error: string | null;
+}
+
+export interface RunFilter {
+  workflow?: string;
+  version?: string;
+  runId?: string;
+  status?: Status;
+  /** At most this many runs. Default 50. */
+  limit?: number;
+}
+
+/** `listRuns` as SQL: a WHERE clause over the filter and its arguments, `$n` or `?` style. */
+export function runFilterSql(
+  tenant: string,
+  filter: RunFilter,
+  param: (i: number) => string,
+): { where: string; args: (string | number)[]; limit: number } {
+  const args: (string | number)[] = [tenant];
+  const where = [`tenant = ${param(1)}`];
+  for (const [column, value] of [
+    ["workflow", filter.workflow],
+    ["version", filter.version],
+    ["run_id", filter.runId],
+    ["status", filter.status],
+  ] as const) {
+    if (value === undefined) continue;
+    args.push(value);
+    where.push(`${column} = ${param(args.length)}`);
+  }
+  const limit = filter.limit ?? 50;
+  if (!(Number.isInteger(limit) && limit > 0))
+    throw new InvalidArgumentError("limit must be a positive integer");
+  return { where: where.join(" AND "), args, limit };
 }
 
 export interface StepRecord {
@@ -190,6 +227,11 @@ export interface Store {
    * its steps and events. Returns false when the tenant has no completed run.
    */
   evictOldestCompletedRun?(tenant: string): Promise<boolean>;
+  /**
+   * Optional: this tenant's runs, most recently updated first, filtered by every field given.
+   * Used by `crukx.listRuns`, the CLI and the local dashboard.
+   */
+  listRuns?(tenant: string, filter?: RunFilter): Promise<RunRecord[]>;
   /** Optional size-cap support: bytes the stored data occupies, excluding free pages. */
   usedBytes?(): Promise<number>;
   /** Optional: give space freed by deletes back to the file system. Best-effort. */
@@ -414,6 +456,16 @@ export class SqliteStore implements Store {
       .prepare(`SELECT * FROM runs WHERE ${KEY_WHERE}`)
       .get(...k(key)) as Row | undefined;
     return row && toRun(row);
+  }
+
+  async listRuns(tenant: string, filter: RunFilter = {}) {
+    const { where, args, limit } = runFilterSql(tenant, filter, () => "?");
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM runs WHERE ${where} ORDER BY updated_at DESC, workflow, version, run_id LIMIT ?`,
+      )
+      .all(...args, limit) as Row[];
+    return rows.map(toRun);
   }
 
   async getStep(key: RunKey, name: string) {
