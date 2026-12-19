@@ -4,6 +4,7 @@ export {
   type RunReport,
   type StepContext,
   type StepOptions,
+  type StepReport,
   type WorkflowContext,
   type WorkflowOptions,
 } from "./crukx.js";

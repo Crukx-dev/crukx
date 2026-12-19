@@ -223,3 +223,38 @@ def test_concurrent_processes_migrate_a_new_file_once(tmp_path: Path) -> None:
     ]
     errors = [p.communicate()[1].decode() for p in procs]
     assert [p.returncode for p in procs] == [0] * 6, errors
+
+
+def test_step_sizes_are_recorded() -> None:
+    events: list[dict[str, Any]] = []
+    c = Crukx({"dbPath": ":memory:", "onEvent": events.append})
+
+    def fail(s: Any) -> None:
+        raise RuntimeError("boom")
+
+    c.workflow("wf", {"runId": "r"}, lambda ctx: ctx.step("a", {"input": {"n": 1}}, lambda s: "é"))
+    with pytest.raises(RuntimeError):
+        c.workflow("wf", {"runId": "r2"}, lambda ctx: ctx.step("b", {"input": [1, 2]}, fail))
+    executed = next(e for e in events if e["type"] == "step.executed")
+    assert (executed["inputBytes"], executed["outputBytes"]) == (17, 14)
+    failed = next(e for e in events if e["type"] == "step.failed")
+    assert failed["inputBytes"] == 15 and "outputBytes" not in failed
+    assert c.get_run("wf", "r")["steps"][0]["output_bytes"] == 14  # type: ignore[index]
+    assert c.get_run("wf", "r2")["steps"][0]["output_bytes"] is None  # type: ignore[index]
+
+
+def test_steps_are_listed_in_execution_order_within_one_millisecond(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import crukx.store as store
+
+    monkeypatch.setattr(store, "_now", lambda: 1_800_000_000_000)
+    c = Crukx({"dbPath": ":memory:"})
+
+    def wf(ctx: Any) -> None:
+        for name in ("zeta", "alpha", "mid"):
+            ctx.step(name, {}, lambda s: 1)
+
+    c.workflow("wf", {"runId": "r"}, wf)
+    steps = c.get_run("wf", "r")["steps"]  # type: ignore[index]
+    assert [s["name"] for s in steps] == ["zeta", "alpha", "mid"]
