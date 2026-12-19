@@ -62,6 +62,7 @@ child process mid-workflow and restarts it.
 | `sideEffect` | `"reuse-result"` (do once) or `"execute-again"` (every run). Required for steps that touch the outside world. |
 | `idempotencyKey` | Optional key naming a step's effect (`charge:${orderId}`). The effect runs at most once per key in the tenant, across all runs; later steps with the key get the recorded result. |
 | `externalDedup` | Declare that the step passes `s.idempotencyKey` to an API that deduplicates by it; an interrupted step is then retried instead of raising `SideEffectUncertainError`. |
+| `previousNames` | A step's old names, newest first (`ctx.step("summarize", { input, previousNames: ["summary"] }, fn)`). The name is part of a step's identity, so a rename alone would execute it again in a resumed run, side effect included; with its old names listed, the old record is reused and `s.idempotencyKey` stays the same. An undeclared rename is reported with `console.warn`. |
 | `forkFrom` | Start a new run that reuses matching completed steps of another run — branching without recomputing. |
 | `tenant` | Isolation boundary; part of every key. |
 

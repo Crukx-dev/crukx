@@ -16,6 +16,7 @@ import socket
 import threading
 import time
 import uuid
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -352,7 +353,24 @@ class Crukx:
         input_hash = sha256(input_json)
         input_bytes = _bytes(input_json)
 
+        previous_names = options.get("previous_names") or []
+        if (
+            not isinstance(previous_names, (list, tuple))
+            or any(not isinstance(n, str) or n in ("", name) for n in previous_names)
+            or len(set(previous_names)) != len(previous_names)
+        ):
+            raise InvalidArgumentError(
+                f'step "{name}": previous_names must be distinct non-empty strings '
+                "other than its name"
+            )
+        # The record of this step: under its name, or else under the newest old name with one.
         prev = self._store.get_step(key, name)
+        renamed_from: str | None = None
+        for old in [] if prev is not None else previous_names:
+            old_rec = self._store.get_step(key, old)
+            if old_rec is not None:
+                prev, renamed_from = {**old_rec, "name": name}, old
+                break
         # A poison-pill step is not re-executed with the same input and version: the recorded
         # error is re-raised. Changing either (a fix) lets it execute again.
         if (
@@ -361,10 +379,14 @@ class Crukx:
             and prev.get("fatal")
             and prev.get("input_hash") == input_hash
         ):
-            raise FatalStepError.recorded(name, prev.get("error") or "")
+            recorded = FatalStepError.recorded(renamed_from or name, prev.get("error") or "")
+            raise recorded if renamed_from is None else FatalStepError(name, recorded.cause)
         if prev is not None and side_effect != "execute-again":
             if prev.get("status") == "completed" and prev.get("input_hash") == input_hash:
-                return self._reuse(key, prev, key["run_id"])
+                if renamed_from is not None:
+                    self._verify(prev)
+                    self._store.copy_step(key, owner, prev)
+                return self._reuse(key, prev, key["run_id"], renamed_from)
             if (
                 prev.get("status") == "running"
                 and side_effect == "reuse-result"
@@ -372,16 +394,25 @@ class Crukx:
             ):
                 raise SideEffectUncertainError(name)
         if prev is None and fork_key is not None and side_effect is None:
-            src = self._store.get_step(fork_key, name)
-            if (
-                src is not None
-                and src.get("status") == "completed"
-                and src.get("input_hash") == input_hash
-                and src.get("side_effect") is None
-            ):
-                self._verify(src)
-                self._store.copy_step(key, owner, src)
-                return self._reuse(key, src, fork_key["run_id"])
+            for source in [name, *previous_names]:
+                found = self._store.get_step(fork_key, source)
+                if found is None:
+                    continue
+                if (
+                    found.get("status") == "completed"
+                    and found.get("input_hash") == input_hash
+                    and found.get("side_effect") is None
+                ):
+                    src = {**found, "name": name}
+                    self._verify(src)
+                    self._store.copy_step(key, owner, src)
+                    return self._reuse(
+                        key, src, fork_key["run_id"], None if source == name else source
+                    )
+                break
+        # A keyed step is found by its key, and an "execute-again" one runs anyway.
+        if prev is None and idem_key is None and side_effect != "execute-again":
+            self._warn_undeclared_rename(key, seen, name, input_hash)
 
         if idem_key is not None:
             claim = self._store.claim_idempotency_key(
@@ -420,7 +451,9 @@ class Crukx:
                 return self._reuse(key, rec, claim["run_id"])
 
         attempt = self._store.start_step(key, owner, name, input_hash, side_effect)
-        s = StepContext(attempt, _step_idempotency_key(key, name, input_hash, idem_key))
+        # The original name, so a renamed step keeps the key providers saw.
+        key_name = previous_names[-1] if previous_names else name
+        s = StepContext(attempt, _step_idempotency_key(key, key_name, input_hash, idem_key))
 
         t0 = time.monotonic()
         ran = False
@@ -477,14 +510,45 @@ class Crukx:
         )
         return _value(output)
 
-    def _reuse(self, key: dict[str, str], rec: dict[str, Any], from_run_id: str) -> Any:
+    def _warn_undeclared_rename(
+        self, key: dict[str, str], seen: set[str], name: str, input_hash: str
+    ) -> None:
+        """Probably a renamed step: say so, since a silent rename repeats the work."""
+        try:
+            orphans = [
+                s["name"]
+                for s in self._store.list_steps(key)
+                if s["status"] == "completed"
+                and s["input_hash"] == input_hash
+                and s["name"] not in seen
+            ]
+        except Exception:
+            return
+        if orphans:
+            names = ", ".join(json.dumps(n) for n in orphans)
+            warnings.warn(
+                f'step "{name}" executes, but run "{key["run_id"]}" has a completed step with '
+                f"the same input that this execution has not called: {names}. If you renamed "
+                f"it, add previous_names: [{names}] to reuse its result.",
+                stacklevel=4,
+            )
+
+    def _reuse(
+        self,
+        key: dict[str, str],
+        rec: dict[str, Any],
+        from_run_id: str,
+        renamed_from: str | None = None,
+    ) -> Any:
         output = self._verify(rec)
+        renamed = {} if renamed_from is None else {"renamedFrom": renamed_from}
         self._emit(
             self._event(
                 key,
                 "step.reused",
                 step=rec["name"],
                 fromRunId=from_run_id,
+                **renamed,
                 outputBytes=_bytes(output),
                 avoided={"durationMs": rec.get("duration_ms"), "usage": rec.get("usage")},
             )

@@ -62,6 +62,8 @@ c.workflow("wf", {"runId": "r1", "version": "1"}, lambda ctx: ctx.step("a", {}, 
 - `side_effect` — `"reuse-result"` (never re-run once done) or `"execute-again"` (always run).
 - `idempotency_key` — names a cross-run effect; deduplicates by it.
 - `external_dedup` — the step passes its key to an API that deduplicates (Stripe, email).
+- `previous_names` — the step's old names, newest first, so a renamed step reuses its record
+  (and keeps its `idempotency_key`) instead of executing again. Undeclared renames warn.
 - `timeout_ms` — per-step timeout (up to 2147483647). fn runs in a worker thread; after the
   timeout the step raises `StepTimeoutError` and `s.cancelled` is set, while fn keeps running
   (Python cannot stop a thread), so check `s.cancelled` in long loops. A timed-out
