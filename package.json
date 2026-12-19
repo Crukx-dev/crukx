@@ -11,7 +11,8 @@
     "test": "pnpm -r test",
     "lint": "biome check .",
     "format": "biome format --write .",
-    "ci": "pnpm lint && pnpm build && pnpm typecheck && pnpm test"
+    "ci": "pnpm lint && pnpm build && pnpm typecheck && pnpm test",
+    "test:resilience": "pnpm --filter @crukxdev/sdk test:resilience"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
