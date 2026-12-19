@@ -9,7 +9,8 @@ Include affected version, reproduction steps and impact. We acknowledge within 2
 
 ## Supported versions
 
-Developer preview: only the latest `0.x` release receives fixes.
+Developer preview: only the latest `0.x` release receives fixes. After 1.0, the previous major
+version also receives security fixes for six months ([stability promise](docs/stability.md)).
 
 ## Security model of `@crukxdev/sdk`
 

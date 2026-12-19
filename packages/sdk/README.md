@@ -8,7 +8,8 @@ a crash, timeout or failed step never makes you pay for finished work again.
 npx crukx init        # or: npm install @crukxdev/sdk
 ```
 
-Requires Node ≥ 22.13. Zero runtime dependencies.
+Requires Node ≥ 22.13. Zero runtime dependencies. Preview, but your stored state and step
+identity are already frozen: see the [stability promise](https://github.com/Crukx-dev/crukx/blob/main/docs/stability.md).
 
 ## 60-second example
 

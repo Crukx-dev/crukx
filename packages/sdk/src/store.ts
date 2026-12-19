@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  CrukxError,
   InvalidArgumentError,
   LeaseLostError,
   RunInProgressError,
@@ -354,7 +355,8 @@ export class SqliteStore implements Store {
         user_version: number;
       };
       if (row.user_version > SCHEMA_VERSION) {
-        throw new Error(
+        throw new CrukxError(
+          "SCHEMA_TOO_NEW",
           `state db schema v${row.user_version} is newer than this SDK (v${SCHEMA_VERSION})`,
         );
       }
