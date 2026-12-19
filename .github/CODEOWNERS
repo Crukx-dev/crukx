@@ -1,0 +1,15 @@
+# Two maintainers review every change, so no part of Crukx depends on one person.
+# Owners are requested automatically on pull requests touching their paths (last match wins).
+# To become a code owner: see CONTRIBUTING.md, "Becoming a maintainer".
+
+*                         @Shafwansafi06 @VarunGore36
+
+# The engine and its storage: correctness and durability promises (docs/contracts.md).
+/packages/sdk/src/        @Shafwansafi06 @VarunGore36
+/crukx-python/            @VarunGore36 @Shafwansafi06
+
+# Promises to users: changes here change what Crukx guarantees.
+/docs/contracts.md        @Shafwansafi06 @VarunGore36
+/docs/stability.md        @Shafwansafi06 @VarunGore36
+/SECURITY.md              @Shafwansafi06 @VarunGore36
+/.github/                 @Shafwansafi06 @VarunGore36

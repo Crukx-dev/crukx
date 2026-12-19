@@ -239,6 +239,11 @@ carries `durationMs` and `inputBytes`; `getRun` gives each step's `durationMs` a
 `.agents/skills/crukx/SKILL.md` ([source](skills/crukx/SKILL.md)), covering when to use Crukx,
 when not to, and the rules above.
 
+## Contributing
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md), the public
+[roadmap](ROADMAP.md) and [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+
 ## Repository
 
 | Path | |

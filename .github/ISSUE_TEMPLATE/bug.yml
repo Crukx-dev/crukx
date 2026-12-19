@@ -1,0 +1,22 @@
+name: Bug report
+description: Something Crukx did wrong, or a promise it broke
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Smallest code that reproduces it
+      render: ts
+  - type: input
+    attributes:
+      label: Versions
+      placeholder: "@crukxdev/sdk 0.1.0-preview.0, Node 24.1, SQLite or Postgres 17"
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: "Security problem? Do not open an issue: see SECURITY.md."
