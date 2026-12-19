@@ -25,6 +25,7 @@ CRUKX_TEST_POSTGRES=postgres://... CRUKX_CHAOS_ITERATIONS=200 pnpm test:resilien
 | `crash.test.ts` | A process that fails or is SIGKILLed mid-workflow, restarted. | Completed steps are reused, from real process output. |
 | `distributed.test.ts` | Two machines on one Postgres database; a machine killed after charging. | The run is handed over, reusing completed steps; the charge happens once. |
 | `stress.test.ts` | 500 random values; awkward values and a 5 MB result on both stores; failures at random points; timeouts; parallel failures; a step longer than the 30 s lease; 10 processes racing on a fresh database (SQLite and Postgres). | Exact round-trips; every step succeeds exactly once; the lease is kept; opening and migrating a new database under contention never fails. |
+| `store-parity.test.ts` | One script of scenarios on SqliteStore and PostgresStore: awkward values, resume, fatal errors and fixes, interrupted and repeated side effects, `externalDedup`, idempotency keys (reuse, conflict, in use), forks, timeouts, contention, listing, retention, tenants. | Identical results, step records (status, hashes, outputs, attempts, usage, sizes) and event sequences, and the right ones. One documented difference: steps started in the same millisecond are listed in execution order by SqliteStore, by name by PostgresStore. |
 
 Not covered (and not claimed): power loss or a kernel crash (SQLite runs with `synchronous=FULL`
 and WAL; Postgres with its own durability settings), disks that lie about flushes, and an
