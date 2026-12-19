@@ -22,7 +22,7 @@ import {
   SqliteStore,
   type Store,
   canonicalize,
-} from "../src/index.js";
+} from "../../src/index.js";
 
 // Same convention as postgres.test.ts: CRUKX_TEST_POSTGRES must be disposable, its crukx_ tables
 // are truncated. The files share that server, so they run one after another (vitest.config.ts).
@@ -294,7 +294,7 @@ describe("configuration", () => {
 });
 
 describe("many real processes executing the same run", () => {
-  const fixture = join(import.meta.dirname, "fixtures", "worker.mjs");
+  const fixture = join(import.meta.dirname, "..", "fixtures", "worker.mjs");
   async function race(db: string, processes: number) {
     const counts = join(tmp(), "counts");
     const startAt = String(Date.now() + 1500);

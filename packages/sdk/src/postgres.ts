@@ -8,6 +8,7 @@ import {
   type StepRecord,
   type Store,
   type Usage,
+  parseEvent,
   runFilterSql,
   toCompletedClaim,
   toRun,
@@ -446,7 +447,7 @@ export class PostgresStore implements Store {
       `SELECT body FROM crukx_events WHERE ${KEY} ORDER BY id`,
       k(key),
     );
-    return rows.map((r) => JSON.parse(r.body as string) as CrukxEvent);
+    return rows.flatMap((r) => parseEvent(r.body));
   }
 
   /**

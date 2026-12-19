@@ -39,7 +39,9 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "pnpm build && vitest run"
+    "test": "pnpm build && vitest run",
+    "test:resilience": "pnpm build && vitest run --config vitest.resilience.config.ts",
+    "prepublishOnly": "pnpm test:resilience"
   },
   "keywords": [
     "ai",
