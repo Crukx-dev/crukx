@@ -1,0 +1,45 @@
+name: resilience
+# The resilience suite (docs/resilience.md) on every release, every version tag and nightly,
+# with many more random crash sequences than pull requests run. Pull requests run the same
+# tests with a few iterations, as part of `pnpm test` in ci.yml.
+on:
+  release:
+    types: [published]
+  push:
+    tags: ["v*", "sdk-v*"]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: Random crash sequences per store and mode
+        default: "100"
+
+jobs:
+  resilience:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      CRUKX_TEST_POSTGRES: postgres://postgres:test@localhost:5432/postgres
+      CRUKX_CHAOS_ITERATIONS: ${{ github.event.inputs.iterations || '100' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:resilience

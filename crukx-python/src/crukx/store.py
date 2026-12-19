@@ -83,7 +83,27 @@ def _json(value: dict[str, Any] | None) -> str | None:
 
 
 def _parse_json(value: str | None) -> dict[str, Any] | None:
-    return json.loads(value) if value is not None else None
+    """Usage is telemetry: a corrupted value reads as missing, never blocking a resume."""
+    if not value:
+        return None
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _parse_events(bodies: list[str]) -> list[dict[str, Any]]:
+    """Events are telemetry too: an unreadable row is skipped."""
+    events = []
+    for body in bodies:
+        try:
+            event = json.loads(body)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and "type" in event:
+            events.append(event)
+    return events
 
 
 class Store:
@@ -551,7 +571,7 @@ class Store:
 
     def list_events(self, key: dict[str, str]) -> list[dict[str, Any]]:
         rows = self._all(f"SELECT body FROM events WHERE {KEY_WHERE} ORDER BY id", _key_args(key))
-        return [json.loads(r["body"]) for r in rows]
+        return _parse_events([r["body"] for r in rows])
 
     # ---- retention / size cap ----
 

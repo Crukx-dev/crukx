@@ -9,7 +9,7 @@ import {
   PostgresStore,
   RunInProgressError,
   type RunKey,
-} from "../src/index.js";
+} from "../../src/index.js";
 
 /**
  * Two `Crukx` instances share one Postgres database, as two machines would. These run in one
@@ -131,7 +131,7 @@ const url = process.env.CRUKX_TEST_POSTGRES;
 describe.skipIf(!url)(
   "distributed runs across real processes (real server)",
   () => {
-    const fixture = join(import.meta.dirname, "fixtures", "charge.mjs");
+    const fixture = join(import.meta.dirname, "..", "fixtures", "charge.mjs");
     const run = (dir: string, runId: string, mode: string, dedup: boolean) => {
       const r = spawnSync(
         process.execPath,
