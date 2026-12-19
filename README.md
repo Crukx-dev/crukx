@@ -204,9 +204,19 @@ const crukx = new Crukx({ onEvent: (e) => console.log(e.type, "step" in e ? e.st
 await crukx.getRun("research-agent", "research-001"); // { run, steps, events }
 ```
 
+Locally, with no account or API key (these only read `.crukx/state.db`):
+
 ```bash
-npx crukx inspect research-agent research-001
+npx crukx runs                      # recent runs: status, steps done, time, error
+npx crukx steps research-001        # each step: time, output size, tokens, cost
+npx crukx resume research-001       # what a rerun reuses, repeats, or refuses
+npx crukx resume research-001 -- node agent.mjs   # then rerun, with CRUKX_RUN_ID set
 ```
+
+`crukx resume` cannot run your code by itself: it shows the plan (e.g. a fatal step that will
+be refused, or an interrupted side effect that will raise `SideEffectUncertainError`), and with
+`-- <command>` runs your program with `CRUKX_RUN_ID`, `CRUKX_WORKFLOW` and `CRUKX_VERSION` set,
+so it can resume the same run. Every command takes `--json`, `--tenant` and `--db`.
 
 `step.reused` events carry `avoided: { durationMs, usage }` — the time, tokens and cost the
 original execution took, i.e. what reuse saved. Only provider-reported numbers; nothing estimated.
@@ -227,7 +237,7 @@ when not to, and the rules above.
 |---|---|
 | `packages/sdk` | `@crukxdev/sdk` |
 | `apps/studio` | Demo: interrupt, resume and branch a story |
-| `packages/cli` | `crukx` CLI (`init`, `inspect`, `serve`) |
+| `packages/cli` | `crukx` CLI (`init`, `runs`, `steps`, `resume`, `inspect`, `serve`) |
 | `crukx-python` | Python client |
 | `skills/crukx` | Agent skill |
 | `docs/` | Contract, HTTP gateway protocol |

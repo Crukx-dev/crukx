@@ -2,11 +2,13 @@ import { LeaseLostError, RunInProgressError } from "./errors.js";
 import {
   type CrukxEvent,
   type IdempotencyClaim,
+  type RunFilter,
   type RunKey,
   type SideEffectPolicy,
   type StepRecord,
   type Store,
   type Usage,
+  runFilterSql,
   toCompletedClaim,
   toRun,
   toStep,
@@ -220,6 +222,15 @@ export class PostgresStore implements Store {
       k(key),
     );
     return row && toRun(row);
+  }
+
+  async listRuns(tenant: string, filter: RunFilter = {}) {
+    const { where, args, limit } = runFilterSql(tenant, filter, (i) => `$${i}`);
+    const rows = await this.#rows(
+      `SELECT * FROM crukx_runs WHERE ${where} ORDER BY updated_at DESC, workflow, version, run_id LIMIT $${args.length + 1}`,
+      [...args, limit],
+    );
+    return rows.map(toRun);
   }
 
   async getStep(key: RunKey, name: string) {

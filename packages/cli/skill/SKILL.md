@@ -98,8 +98,12 @@ Calls with tools or structured `output` are refused; use `ctx.step` with an expl
 ## Inspect
 
 ```bash
-npx crukx inspect research-agent research-001
+npx crukx runs                     # recent runs, newest first
+npx crukx steps research-001       # each step: status, time, output size, tokens, cost
+npx crukx resume research-001      # what a rerun will reuse, repeat or refuse
 ```
+
+All read-only and local (no API key). Add `--json` to parse the output.
 
 or `await crukx.getRun("research-agent", "research-001")` → run status, steps, events.
 `new Crukx({ onEvent })` receives `step.executed` / `step.reused` (with `avoided` duration and
