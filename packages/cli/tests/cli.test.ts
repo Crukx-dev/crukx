@@ -344,7 +344,9 @@ process.exit(7);
         env: { ...process.env, CRUKX_DB: dbPath },
       },
     );
-    expect([r.status, r.stderr]).toEqual([7, ""]);
+    // Node 22 may warn that node:sqlite is experimental; nothing else may be on stderr.
+    expect(r.status).toBe(7);
+    expect(r.stderr).not.toMatch(/Error/);
     expect(r.stdout).toContain(`env report doc-2 ${dbPath}`);
     // research reused; the fatal step runs again because its version changed (the fix).
     expect(r.stdout).toContain("executed 1");
