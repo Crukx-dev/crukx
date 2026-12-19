@@ -258,3 +258,35 @@ def test_steps_are_listed_in_execution_order_within_one_millisecond(
     c.workflow("wf", {"runId": "r"}, wf)
     steps = c.get_run("wf", "r")["steps"]  # type: ignore[index]
     assert [s["name"] for s in steps] == ["zeta", "alpha", "mid"]
+
+
+def test_damaged_usage_and_events_never_block_a_resume(tmp_path: Path) -> None:
+    import sqlite3
+
+    db = str(tmp_path / "s.db")
+    calls: list[int] = []
+
+    def step(s: Any) -> str:
+        calls.append(1)
+        s.report_usage({"inputTokens": 5})
+        return "real"
+
+    def run() -> Any:
+        c = Crukx({"dbPath": db})
+        try:
+            return c.workflow("wf", {"runId": "r"}, lambda ctx: ctx.step("a", {"input": 1}, step))
+        finally:
+            c.close()
+
+    run()
+    raw = sqlite3.connect(db)
+    raw.execute("UPDATE steps SET usage = '{not json'")
+    raw.execute("UPDATE events SET body = 'garbage' WHERE type = 'run.started'")
+    raw.commit()
+    raw.close()
+    assert run() == "real"
+    assert calls == [1]
+    report = Crukx({"dbPath": db}).get_run("wf", "r")
+    assert report is not None
+    assert report["steps"][0]["usage"] is None
+    assert [e["type"] for e in report["events"]].count("run.started") == 1

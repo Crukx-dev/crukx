@@ -700,7 +700,7 @@ export class SqliteStore implements Store {
       this.#db
         .prepare(`SELECT body FROM events WHERE ${KEY_WHERE} ORDER BY id`)
         .all(...k(key)) as { body: string }[]
-    ).map((r) => JSON.parse(r.body) as CrukxEvent);
+    ).flatMap((r) => parseEvent(r.body));
   }
 
   async purgeCompletedRunsOlderThan(tenant: string, maxAgeMs: number) {
@@ -784,6 +784,32 @@ export function toRun(r: Row): RunRecord {
   };
 }
 
+/**
+ * Usage and events are telemetry: a corrupted value reads as missing instead of making the
+ * step (or the run report) unreadable, so it can never block a resume. Step outputs are not
+ * parsed leniently: they are checked against their hash and raise IntegrityError.
+ */
+export function parseUsage(v: unknown): Usage | null {
+  if (!v) return null;
+  try {
+    const u = JSON.parse(v as string) as unknown;
+    return u && typeof u === "object" && !Array.isArray(u)
+      ? (u as Usage)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseEvent(body: unknown): CrukxEvent[] {
+  try {
+    const e = JSON.parse(body as string) as unknown;
+    return e && typeof e === "object" && "type" in e ? [e as CrukxEvent] : [];
+  } catch {
+    return [];
+  }
+}
+
 export function toStep(r: Row): StepRecord {
   return {
     name: r.name as string,
@@ -795,7 +821,7 @@ export function toStep(r: Row): StepRecord {
     error: r.error as string | null,
     attempts: Number(r.attempts),
     durationMs: num(r.duration_ms),
-    usage: r.usage ? (JSON.parse(r.usage as string) as Usage) : null,
+    usage: parseUsage(r.usage),
     startedAt: Number(r.started_at),
     finishedAt: num(r.finished_at),
     fatal: Boolean(Number(r.fatal ?? 0)),
@@ -809,7 +835,7 @@ export function toCompletedClaim(r: Row): IdempotencyClaim {
     output: r.output as string,
     outputHash: r.output_hash as string,
     durationMs: num(r.duration_ms),
-    usage: r.usage ? (JSON.parse(r.usage as string) as Usage) : null,
+    usage: parseUsage(r.usage),
     startedAt: Number(r.started_at),
     finishedAt: num(r.finished_at),
   };

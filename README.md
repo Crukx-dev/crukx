@@ -75,6 +75,8 @@ returns, so behaviour does not change between fresh and resumed runs.
 - One execution per run at a time (`RunInProgressError`); a crashed process's claim is taken over
   at once on the same machine (SQLite), or after 30 s elsewhere and on Postgres. A process that lost its claim cannot write.
 - Failed or interrupted work is never reported as completed.
+- Each of these is tested by killing real processes, damaging real files and racing real
+  processes, on SQLite and Postgres, on every release: see the [resilience suite](docs/resilience.md).
 - **Exactly-once for external effects only with the provider's help.** An interrupted
   `"reuse-result"` side effect raises `SideEffectUncertainError` instead of guessing. See
   [Side effects without duplicates](#side-effects-without-duplicates) for what closes the gap.
