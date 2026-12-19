@@ -116,6 +116,8 @@ export type CrukxEvent = RunKey & {
         step: string;
         /** Run the result came from: this run, the `forkFrom` run, or the run that completed the step's `idempotencyKey`. */
         fromRunId: string;
+        /** The step was recorded under this old name (see `previousNames`). */
+        renamedFrom?: string;
         /** UTF-8 bytes of the reused result. */
         outputBytes?: number;
         avoided: { durationMs: number | null; usage: Usage | null };

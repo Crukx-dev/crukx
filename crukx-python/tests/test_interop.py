@@ -198,5 +198,23 @@ def test_step_sizes_match_node(tmp_path: Path) -> None:
     assert report["steps"][0]["output_bytes"] == 25
 
 
+def test_python_reuses_a_step_node_recorded_under_its_old_name(tmp_path: Path) -> None:
+    db = str(tmp_path / "state.db")
+    node(
+        f"const c = new crukx.Crukx({{ dbPath: {json.dumps(db)} }});"
+        ' await c.workflow("w", { runId: "r" }, (ctx) =>'
+        '   ctx.step("summary", { input: 1 }, () => "n"));'
+    )
+    c = Crukx({"dbPath": db})
+    out = c.workflow(
+        "w",
+        {"runId": "r"},
+        lambda ctx: ctx.step(
+            "summarize", {"input": 1, "previous_names": ["summary"]}, lambda s: "p"
+        ),
+    )
+    assert out == "n"
+
+
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(pytest.main([__file__, "-v"]))

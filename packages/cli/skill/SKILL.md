@@ -71,6 +71,8 @@ Calls with tools or structured `output` are refused; use `ctx.step` with an expl
    upstream outputs). Changed input → step re-executes. Omit `input` only if the step's result
    never changes for this run.
 3. **Step names are unique per execution.** In loops use `ctx.step(\`chapter-${i}\`, ...)`.
+   **Renaming a step** changes its identity: list the old name, `previousNames: ["old-name"]`
+   (newest first), or resumed runs execute it again, side effects included.
 4. **Return plain JSON** (objects, arrays, strings, finite numbers, booleans, null). Dates, Maps,
    class instances throw `NonSerializableError`. Convert first (`date.toISOString()`).
 5. **Version code changes**: `{ version: "2" }` on a step, or `{ runId, version: "2" }` on the
