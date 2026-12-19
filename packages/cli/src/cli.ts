@@ -21,6 +21,8 @@ Usage:
   crukx resume <runId> [--workflow w] [--version v] [-- <command>]
                                      what a rerun reuses, repeats or refuses; then
                                      runs <command> with CRUKX_RUN_ID set
+  crukx dashboard [--port 4545]     read-only local dashboard at http://localhost:4545
+                                     (no account or API key; nothing leaves this machine)
   crukx inspect <workflow> <runId> [--version v]
                                      a run's steps (stable output for scripts)
   crukx serve [--port 8787] [--host 127.0.0.1]
@@ -28,7 +30,8 @@ Usage:
                                      token from $CRUKX_GATEWAY_TOKEN
 
   Every command but init takes --tenant t (or $CRUKX_TENANT) and --db path (or $CRUKX_DB;
-  default ./.crukx/state.db). runs, steps, resume and inspect only read the file.
+  default ./.crukx/state.db). runs, steps, resume, dashboard and inspect only
+  read the file.
   crukx help`;
 
 async function main(argv: string[], cwd = process.cwd()): Promise<number> {
@@ -36,9 +39,16 @@ async function main(argv: string[], cwd = process.cwd()): Promise<number> {
   if (cmd === "init") return init(cwd, !rest.includes("--no-install"));
   if (cmd === "inspect") return inspect(rest, cwd);
   if (cmd === "serve") return serve(rest, cwd);
-  if (cmd === "runs" || cmd === "steps" || cmd === "resume") {
+  if (
+    cmd === "runs" ||
+    cmd === "steps" ||
+    cmd === "resume" ||
+    cmd === "dashboard"
+  ) {
     const views = await import("./runs.js");
     try {
+      if (cmd === "dashboard")
+        return await (await import("./dashboard.js")).dashboard(rest, cwd);
       return await views[cmd](rest, cwd);
     } catch (e) {
       if (!(e instanceof views.UsageError)) throw e;

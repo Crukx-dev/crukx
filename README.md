@@ -211,7 +211,11 @@ npx crukx runs                      # recent runs: status, steps done, time, err
 npx crukx steps research-001        # each step: time, output size, tokens, cost
 npx crukx resume research-001       # what a rerun reuses, repeats, or refuses
 npx crukx resume research-001 -- node agent.mjs   # then rerun, with CRUKX_RUN_ID set
+npx crukx dashboard                 # the same in a browser: http://localhost:4545
 ```
+
+The dashboard is read-only, listens on 127.0.0.1 only, and refreshes every few seconds: runs,
+each step's time and output size as bars, what a rerun will do, and what reuse saved.
 
 `crukx resume` cannot run your code by itself: it shows the plan (e.g. a fatal step that will
 be refused, or an interrupted side effect that will raise `SideEffectUncertainError`), and with
@@ -237,7 +241,7 @@ when not to, and the rules above.
 |---|---|
 | `packages/sdk` | `@crukxdev/sdk` |
 | `apps/studio` | Demo: interrupt, resume and branch a story |
-| `packages/cli` | `crukx` CLI (`init`, `runs`, `steps`, `resume`, `inspect`, `serve`) |
+| `packages/cli` | `crukx` CLI (`init`, `runs`, `steps`, `resume`, `dashboard`, `inspect`, `serve`) |
 | `crukx-python` | Python client |
 | `skills/crukx` | Agent skill |
 | `docs/` | Contract, HTTP gateway protocol |
