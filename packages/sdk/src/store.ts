@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -319,7 +319,7 @@ export class SqliteStore implements Store {
       }
       return;
     }
-    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+    if (path !== ":memory:") createPrivately(path);
     this.#db = new DatabaseSync(path);
     this.#db.exec(
       `PRAGMA busy_timeout = ${BUSY_MS}; PRAGMA synchronous = FULL;`,
@@ -811,6 +811,21 @@ export function parseEvent(body: unknown): CrukxEvent[] {
     return e && typeof e === "object" && "type" in e ? [e as CrukxEvent] : [];
   } catch {
     return [];
+  }
+}
+
+/**
+ * Step outputs are stored in plain text, so new state is private to its owner: the directory
+ * is created 0700 and the file 0600 (SQLite creates its -wal and -shm files with the file's
+ * mode). Existing directories and files keep their permissions. No effect on Windows, where
+ * the folder's ACLs apply.
+ */
+function createPrivately(path: string) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  try {
+    closeSync(openSync(path, "wx", 0o600));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
   }
 }
 
