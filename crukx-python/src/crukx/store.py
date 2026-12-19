@@ -260,7 +260,7 @@ class Store:
 
     def list_steps(self, key: dict[str, str]) -> list[dict[str, Any]]:
         rows = self._all(
-            f"SELECT * FROM steps WHERE {KEY_WHERE} ORDER BY started_at, name", _key_args(key)
+            f"SELECT * FROM steps WHERE {KEY_WHERE} ORDER BY started_at, rowid", _key_args(key)
         )
         return [self._to_step(r) for r in rows]
 

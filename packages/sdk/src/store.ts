@@ -427,7 +427,7 @@ export class SqliteStore implements Store {
     return (
       this.#db
         .prepare(
-          `SELECT * FROM steps WHERE ${KEY_WHERE} ORDER BY started_at, name`,
+          `SELECT * FROM steps WHERE ${KEY_WHERE} ORDER BY started_at, rowid`,
         )
         .all(...k(key)) as Row[]
     ).map(toStep);

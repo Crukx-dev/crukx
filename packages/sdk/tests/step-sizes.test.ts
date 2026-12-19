@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Crukx, type CrukxEvent } from "../src/index.js";
 
 const bytes = (s: string) => Buffer.byteLength(s, "utf8");
@@ -68,4 +68,19 @@ describe("step timing and payload sizes", () => {
     });
     expect((await c.getRun("wf", "r"))?.steps[0]?.outputBytes).toBeNull();
   });
+});
+
+it("lists a run's steps in execution order, even within one millisecond", async () => {
+  const c = new Crukx({ dbPath: ":memory:" });
+  const spy = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+  try {
+    await c.workflow("wf", { runId: "r" }, async (ctx) => {
+      for (const name of ["zeta", "alpha", "mid"])
+        await ctx.step(name, {}, () => 1);
+    });
+  } finally {
+    spy.mockRestore();
+  }
+  const steps = (await c.getRun("wf", "r"))?.steps ?? [];
+  expect(steps.map((s) => s.name)).toEqual(["zeta", "alpha", "mid"]);
 });
