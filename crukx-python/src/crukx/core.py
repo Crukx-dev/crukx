@@ -268,7 +268,10 @@ class Crukx:
             return None
         return {
             "run": run,
-            "steps": self._store.list_steps(key),
+            "steps": [
+                {**step, "output_bytes": None if step["output"] is None else _bytes(step["output"])}
+                for step in self._store.list_steps(key)
+            ],
             "events": self._store.list_events(key),
         }
 
@@ -345,7 +348,9 @@ class Crukx:
                 f'step "{name}": timeout_ms must be between 0 and {MAX_TIMEOUT_MS}'
             )
 
-        input_hash = _input_hash(options.get("input"), options.get("version"))
+        input_json = _input_json(options.get("input"), options.get("version"))
+        input_hash = sha256(input_json)
+        input_bytes = _bytes(input_json)
 
         prev = self._store.get_step(key, name)
         # A poison-pill step is not re-executed with the same input and version: the recorded
@@ -448,6 +453,7 @@ class Crukx:
                     step=name,
                     attempt=attempt,
                     durationMs=duration_ms,
+                    inputBytes=input_bytes,
                     error=error,
                     usage=s.usage,
                 )
@@ -464,6 +470,8 @@ class Crukx:
                 step=name,
                 attempt=attempt,
                 durationMs=duration_ms,
+                inputBytes=input_bytes,
+                outputBytes=_bytes(output),
                 usage=s.usage,
             )
         )
@@ -477,6 +485,7 @@ class Crukx:
                 "step.reused",
                 step=rec["name"],
                 fromRunId=from_run_id,
+                outputBytes=_bytes(output),
                 avoided={"durationMs": rec.get("duration_ms"), "usage": rec.get("usage")},
             )
         )
@@ -547,11 +556,15 @@ def _call(fn: Callable[[StepContext], Any], s: StepContext, timeout_ms: float) -
     return box["value"]
 
 
-def _input_hash(input_: Any, version: Any) -> str:
-    """As the TS SDK: ``sha256(canonicalize({ input, version }))``, where an unset field is
-    ``undefined`` there and so left out, not written as null."""
+def _input_json(input_: Any, version: Any) -> str:
+    """As the TS SDK: ``canonicalize({ input, version })``, hashed to key the step. An unset
+    field is ``undefined`` there and so left out, not written as null."""
     wrapper = {k: v for k, v in (("input", input_), ("version", version)) if v is not None}
-    return sha256(canonicalize(wrapper))
+    return canonicalize(wrapper)
+
+
+def _bytes(text: str) -> int:
+    return len(text.encode("utf-8", "surrogatepass"))
 
 
 def _value(output: str) -> Any:

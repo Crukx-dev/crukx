@@ -124,9 +124,15 @@ export interface WorkflowContext {
   ): Promise<T>;
 }
 
+/** A step as `getRun` reports it. */
+export interface StepReport extends StepRecord {
+  /** UTF-8 bytes of the stored result (`output`); null until the step completes. */
+  outputBytes: number | null;
+}
+
 export interface RunReport {
   run: RunRecord;
-  steps: StepRecord[];
+  steps: StepReport[];
   events: CrukxEvent[];
 }
 
@@ -306,9 +312,12 @@ export class Crukx {
       throw new InvalidArgumentError(
         `step "${name}": this store does not support idempotencyKey`,
       );
-    const inputHash = sha256(
-      canonicalize({ input: options?.input, version: options?.version }),
-    );
+    const inputJson = canonicalize({
+      input: options?.input,
+      version: options?.version,
+    });
+    const inputHash = sha256(inputJson);
+    const inputBytes = byteLength(inputJson);
 
     const prev = await this.#store.getStep(key, name);
     // A fatally failed step (poison pill) is not re-executed with the same input and version:
@@ -459,6 +468,7 @@ export class Crukx {
         step: name,
         attempt,
         durationMs,
+        inputBytes,
         error,
         usage,
       });
@@ -482,6 +492,8 @@ export class Crukx {
       step: name,
       attempt,
       durationMs,
+      inputBytes,
+      outputBytes: byteLength(output),
       usage,
     });
     return (JSON.parse(output) as { value: T }).value;
@@ -495,6 +507,7 @@ export class Crukx {
       type: "step.reused",
       step: rec.name,
       fromRunId,
+      outputBytes: byteLength(output),
       avoided: { durationMs: rec.durationMs, usage: rec.usage },
     });
     return (JSON.parse(output) as { value: T }).value;
@@ -511,7 +524,10 @@ export class Crukx {
     if (!run) return undefined;
     return {
       run,
-      steps: await this.#store.listSteps(key),
+      steps: (await this.#store.listSteps(key)).map((s) => ({
+        ...s,
+        outputBytes: s.output === null ? null : byteLength(s.output),
+      })),
       events: await this.#store.listEvents(key),
     };
   }
@@ -533,6 +549,10 @@ export class Crukx {
       console.error("[crukx] onEvent handler threw:", e);
     }
   }
+}
+
+function byteLength(s: string): number {
+  return Buffer.byteLength(s, "utf8");
 }
 
 /** Returns the stored output after checking it against its hash. */

@@ -164,5 +164,39 @@ def test_idempotency_keys_are_shared_with_node(tmp_path: Path) -> None:
     assert provider_keys == [sha256(canonicalize(["acme", "idempotencyKey", "charge:o1"]))[:32]]
 
 
+def test_step_sizes_match_node(tmp_path: Path) -> None:
+    db = str(tmp_path / "state.db")
+    step = {"input": {"prompt": "héllo", "n": 1.0}, "version": "2"}
+    c = Crukx({"dbPath": db})
+    c.workflow("w", {"runId": "py"}, lambda ctx: ctx.step("a", step, lambda s: ["é", 1.5, None]))
+    c.workflow("w", {"runId": "py"}, lambda ctx: ctx.step("a", step, lambda s: None))
+    c.close()
+    node(
+        f"const c = new crukx.Crukx({{ dbPath: {json.dumps(db)} }});"
+        ' await c.workflow("w", { runId: "js" }, (ctx) =>'
+        f"  ctx.step('a', {json.dumps(step)}, () => ['é', 1.5, null]));"
+    )
+    sizes = json.loads(
+        node(
+            f"const c = new crukx.Crukx({{ dbPath: {json.dumps(db)} }});"
+            " const out = [];"
+            ' for (const id of ["py", "js"]) {'
+            '   const r = await c.getRun("w", id);'
+            "   out.push([r.steps[0].outputBytes, r.events.filter((e) => e.step).map("
+            "     (e) => [e.type, e.inputBytes ?? null, e.outputBytes ?? null])]);"
+            " }"
+            " console.log(JSON.stringify(out));"
+        )
+    )
+    expected = [
+        ["step.executed", 49, 25],
+        ["step.reused", None, 25],
+    ]
+    assert sizes == [[25, expected], [25, expected[:1]]]
+    report = Crukx({"dbPath": db}).get_run("w", "py")
+    assert report is not None
+    assert report["steps"][0]["output_bytes"] == 25
+
+
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(pytest.main([__file__, "-v"]))

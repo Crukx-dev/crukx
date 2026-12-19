@@ -207,6 +207,10 @@ npx crukx inspect research-agent research-001
 `step.reused` events carry `avoided: { durationMs, usage }` — the time, tokens and cost the
 original execution took, i.e. what reuse saved. Only provider-reported numbers; nothing estimated.
 
+To spot slow or bloated steps: `step.executed` events carry `durationMs`, `inputBytes` (the
+canonical input the step is keyed on) and `outputBytes` (the stored result); `step.failed`
+carries `durationMs` and `inputBytes`; `getRun` gives each step's `durationMs` and `outputBytes`.
+
 ## For coding agents
 
 `npx crukx init` installs an agent skill at `.claude/skills/crukx/SKILL.md` and

@@ -59,6 +59,10 @@ export type CrukxEvent = RunKey & {
         step: string;
         attempt: number;
         durationMs: number;
+        /** UTF-8 bytes of the canonical `{ input, version }` the step was keyed on. */
+        inputBytes?: number;
+        /** UTF-8 bytes of the stored result. */
+        outputBytes?: number;
         usage: Usage | null;
       }
     | {
@@ -67,6 +71,7 @@ export type CrukxEvent = RunKey & {
         usage: Usage | null;
         attempt: number;
         durationMs: number;
+        inputBytes?: number;
         error: string;
       }
     | {
@@ -74,6 +79,8 @@ export type CrukxEvent = RunKey & {
         step: string;
         /** Run the result came from: this run, the `forkFrom` run, or the run that completed the step's `idempotencyKey`. */
         fromRunId: string;
+        /** UTF-8 bytes of the reused result. */
+        outputBytes?: number;
         avoided: { durationMs: number | null; usage: Usage | null };
       }
   );
