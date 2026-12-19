@@ -61,16 +61,18 @@ function normalize(report: RunReport | undefined) {
       }))
       .sort((a, b) => a.name.localeCompare(b.name)),
     events: report.events.map((e: CrukxEvent) => {
+      // Times differ between runs of the script: compare everything else.
       const {
         at: _at,
-        tenant: _t,
+        tenant: _tenant,
+        durationMs: _ms,
+        avoided,
         ...rest
-      } = e as CrukxEvent & Record<string, unknown>;
-      const r = rest as Record<string, unknown>;
-      delete r.durationMs;
-      if (r.avoided)
-        r.avoided = { usage: (r.avoided as { usage: unknown }).usage };
-      return r;
+      } = e as CrukxEvent & {
+        durationMs?: number;
+        avoided?: { usage: unknown };
+      };
+      return avoided ? { ...rest, avoided: { usage: avoided.usage } } : rest;
     }),
   };
 }
