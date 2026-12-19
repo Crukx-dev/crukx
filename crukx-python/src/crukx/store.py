@@ -7,6 +7,7 @@ schema (version 3), so Python and Node programs can share a single
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -106,14 +107,23 @@ def _parse_events(bodies: list[str]) -> list[dict[str, Any]]:
     return events
 
 
+def _create_privately(path: str) -> None:
+    """Step outputs are stored in plain text, so new state is private to its owner: the
+    directory is created 0700 and the file 0600 (SQLite gives its -wal and -shm files the
+    file's mode). Existing directories and files keep their permissions."""
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+
+
 class Store:
     """Persistence for runs, steps and events. All writes are fenced on the lease owner."""
 
     def __init__(self, path: str) -> None:
         if path != ":memory:":
-            directory = os.path.dirname(path)
-            if directory:
-                os.makedirs(directory, exist_ok=True)
+            _create_privately(path)
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         # Columns by name: positional indexes silently break when a query or schema changes.
         self._db.row_factory = sqlite3.Row

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
@@ -290,3 +291,21 @@ def test_damaged_usage_and_events_never_block_a_resume(tmp_path: Path) -> None:
     assert report is not None
     assert report["steps"][0]["usage"] is None
     assert [e["type"] for e in report["events"]].count("run.started") == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_new_state_is_private_and_existing_permissions_are_kept(tmp_path: Path) -> None:
+    db = tmp_path / "fresh" / ".crukx" / "state.db"
+    c = Crukx({"dbPath": str(db)})
+    c.workflow("w", {"runId": "r"}, lambda ctx: ctx.step("s", {}, lambda s: "secret"))
+    modes = {p.name: p.stat().st_mode & 0o777 for p in db.parent.iterdir()}
+    c.close()
+    assert db.parent.stat().st_mode & 0o777 == 0o700
+    assert modes["state.db"] == 0o600
+    assert all(m == 0o600 for m in modes.values()), modes
+
+    shared = tmp_path / "shared.db"
+    shared.touch(mode=0o640)
+    shared.chmod(0o640)
+    Crukx({"dbPath": str(shared)}).close()
+    assert shared.stat().st_mode & 0o777 == 0o640

@@ -102,14 +102,22 @@ function init(cwd: string, install: boolean): number {
     }
   }
 
-  const ignore = join(cwd, ".gitignore");
-  const lines = existsSync(ignore) ? readFileSync(ignore, "utf8") : "";
-  if (!lines.split(/\r?\n/).includes(".crukx/")) {
-    writeFileSync(
-      ignore,
-      `${lines}${lines && !lines.endsWith("\n") ? "\n" : ""}.crukx/\n`,
-    );
-    console.log("✓ added .crukx/ to .gitignore (local workflow state)");
+  // Step results are stored in plain text: keep them out of git, and out of Docker images
+  // when the project builds one.
+  for (const [file, always] of [
+    [".gitignore", true],
+    [".dockerignore", false],
+  ] as const) {
+    const ignore = join(cwd, file);
+    if (!always && !existsSync(ignore)) continue;
+    const lines = existsSync(ignore) ? readFileSync(ignore, "utf8") : "";
+    if (!lines.split(/\r?\n/).includes(".crukx/")) {
+      writeFileSync(
+        ignore,
+        `${lines}${lines && !lines.endsWith("\n") ? "\n" : ""}.crukx/\n`,
+      );
+      console.log(`✓ added .crukx/ to ${file} (local workflow state)`);
+    }
   }
 
   for (const dir of [".claude/skills/crukx", ".agents/skills/crukx"]) {
@@ -217,7 +225,8 @@ async function serve(args: string[], cwd: string): Promise<number> {
     );
     return 1;
   }
-  if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
+  if (dbPath !== ":memory:")
+    mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   const { createGateway } = await import("@crukxdev/sdk/gateway");
   const gateway = createGateway({ dbPath, tenant, token });
   const addr = await gateway.listen(port, host);

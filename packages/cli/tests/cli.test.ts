@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -39,12 +39,23 @@ describe("crukx init", () => {
     expect(readFileSync(join(dir, ".gitignore"), "utf8")).toBe(
       "node_modules\n.crukx/\n",
     );
+    expect(existsSync(join(dir, ".dockerignore"))).toBe(false);
     for (const d of [".claude", ".agents"]) {
       expect(
         readFileSync(join(dir, d, "skills/crukx/SKILL.md"), "utf8"),
       ).toMatch(/^---\nname: crukx/);
     }
   });
+});
+
+it("init keeps state out of an existing .dockerignore", () => {
+  const dir = project();
+  writeFileSync(join(dir, ".dockerignore"), "node_modules");
+  expect(crukx(dir, "init", "--no-install").code).toBe(0);
+  expect(crukx(dir, "init", "--no-install").code).toBe(0);
+  expect(readFileSync(join(dir, ".dockerignore"), "utf8")).toBe(
+    "node_modules\n.crukx/\n",
+  );
 });
 
 describe("crukx inspect", () => {
