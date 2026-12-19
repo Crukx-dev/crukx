@@ -148,7 +148,7 @@ export async function runs(argv: string[], cwd: string): Promise<number> {
   }
 }
 
-function counts(steps: StepReport[]) {
+export function counts(steps: StepReport[]) {
   return {
     total: steps.length,
     completed: steps.filter((s) => s.status === "completed").length,

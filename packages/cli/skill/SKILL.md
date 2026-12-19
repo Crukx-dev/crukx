@@ -101,6 +101,7 @@ Calls with tools or structured `output` are refused; use `ctx.step` with an expl
 npx crukx runs                     # recent runs, newest first
 npx crukx steps research-001       # each step: status, time, output size, tokens, cost
 npx crukx resume research-001      # what a rerun will reuse, repeat or refuse
+npx crukx dashboard                # the same in a browser, on localhost
 ```
 
 All read-only and local (no API key). Add `--json` to parse the output.

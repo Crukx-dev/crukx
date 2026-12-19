@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -354,5 +355,133 @@ process.exit(7);
       crukx(dir, "resume", "report", "doc-2", "--", "no-such-command-crukx")
         .err,
     ).toContain("Cannot run no-such-command-crukx");
+  });
+});
+
+describe("crukx dashboard", () => {
+  async function serveDashboard(dir: string, ...args: string[]) {
+    const child = spawn(
+      process.execPath,
+      [bin, "dashboard", "--port", "0", ...args],
+      { cwd: dir },
+    );
+    const [line] = (await once(child.stdout, "data")) as [Buffer];
+    const base = /http:\/\/localhost:\d+/.exec(line.toString())?.[0] as string;
+    return { child, base };
+  }
+  const local = (base: string, path: string, host?: string, method = "GET") =>
+    new Promise<{
+      status: number;
+      body: string;
+      headers: Record<string, unknown>;
+    }>((resolve, reject) => {
+      const u = new URL(path, base);
+      const req = request(
+        {
+          host: "127.0.0.1",
+          port: u.port,
+          path: u.pathname + u.search,
+          method,
+          headers: { host: host ?? u.host },
+        },
+        (res) => {
+          let body = "";
+          res.on("data", (c) => {
+            body += c;
+          });
+          res.on("end", () =>
+            resolve({
+              status: res.statusCode ?? 0,
+              body,
+              headers: res.headers,
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+
+  it("serves the page and read-only run data, to local requests only", async () => {
+    const { dir, dbPath } = await history();
+    const before = readFileSync(dbPath);
+    const { child, base } = await serveDashboard(dir);
+    try {
+      const page = await local(base, "/");
+      expect(page.status).toBe(200);
+      expect(page.body).toContain("<title>Crukx runs</title>");
+      expect(page.headers["content-security-policy"]).toContain(
+        "default-src 'none'",
+      );
+
+      const runs = JSON.parse((await local(base, "/api/runs")).body);
+      expect(
+        runs.runs.map(
+          (r: { workflow: string; runId: string }) =>
+            `${r.workflow}/${r.runId}`,
+        ),
+      ).toEqual(["billing/doc-2", "report/doc-2", "report/doc-1"]);
+      const failed = JSON.parse(
+        (await local(base, "/api/runs?status=failed&workflow=report")).body,
+      );
+      expect(failed.runs.length).toBe(1);
+
+      const detail = JSON.parse(
+        (await local(base, "/api/runs/billing/doc-2?version=3")).body,
+      );
+      expect(
+        detail.steps.map((s: { name: string; plan: { action: string } }) => [
+          s.name,
+          s.plan.action,
+        ]),
+      ).toEqual([
+        ["plain", "reuse"],
+        ["charge", "uncertain"],
+      ]);
+      expect(detail.steps[0]).not.toHaveProperty("output");
+      expect(detail.steps[0].preview).toBe("1");
+      const doc1 = JSON.parse(
+        (await local(base, "/api/runs/report/doc-1")).body,
+      );
+      expect(doc1.steps[0]).toMatchObject({
+        name: "research",
+        outputBytes: 3012,
+      });
+      expect(doc1.steps[0].preview.length).toBeLessThan(3100);
+
+      // Another site resolving to 127.0.0.1 (DNS rebinding) gets nothing.
+      expect((await local(base, "/api/runs", "evil.example")).status).toBe(403);
+      expect((await local(base, "/api/runs", undefined, "POST")).status).toBe(
+        405,
+      );
+      expect((await local(base, "/api/runs/nope/nope")).status).toBe(404);
+      expect((await local(base, "/api/x")).status).toBe(404);
+      expect((await local(base, "/x")).status).toBe(404);
+    } finally {
+      child.kill("SIGTERM");
+      expect((await once(child, "exit"))[0]).toBe(0);
+    }
+    expect(readFileSync(dbPath).equals(before)).toBe(true);
+  });
+
+  it("reports a busy port and bad flags", async () => {
+    const { dir } = await history();
+    const { child, base } = await serveDashboard(dir);
+    try {
+      const port = new URL(base).port;
+      const busy = crukx(dir, "dashboard", "--port", port);
+      expect(busy.code).toBe(1);
+      expect(busy.err).toContain(`Port ${port} is in use`);
+    } finally {
+      child.kill("SIGTERM");
+      await once(child, "exit");
+    }
+    expect(crukx(dir, "dashboard", "--port", "x").err).toContain(
+      "--port must be",
+    );
+    expect(crukx(dir, "dashboard", "extra").err).toContain(
+      "usage: crukx dashboard",
+    );
+    expect(crukx(project(), "dashboard").err).toContain("No state at");
   });
 });

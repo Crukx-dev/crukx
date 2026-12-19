@@ -1,7 +1,7 @@
 {
   "name": "crukx",
   "version": "0.1.0-preview.0",
-  "description": "CLI for Crukx durable AI workflows: crukx init, runs, steps, resume, inspect, serve.",
+  "description": "CLI for Crukx durable AI workflows: crukx init, runs, steps, resume, dashboard, inspect, serve.",
   "license": "MIT",
   "homepage": "https://github.com/Crukx-dev/crukx#readme",
   "bugs": "https://github.com/Crukx-dev/crukx/issues",
