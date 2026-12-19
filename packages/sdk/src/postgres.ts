@@ -1,4 +1,4 @@
-import { LeaseLostError, RunInProgressError } from "./errors.js";
+import { CrukxError, LeaseLostError, RunInProgressError } from "./errors.js";
 import {
   type CrukxEvent,
   type IdempotencyClaim,
@@ -158,7 +158,8 @@ export class PostgresStore implements Store {
     );
     const version = Number(row?.version);
     if (version > SCHEMA_VERSION) {
-      throw new Error(
+      throw new CrukxError(
+        "SCHEMA_TOO_NEW",
         `Crukx Postgres schema v${version} is newer than this SDK (v${SCHEMA_VERSION})`,
       );
     }

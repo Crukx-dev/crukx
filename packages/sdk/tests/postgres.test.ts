@@ -54,7 +54,10 @@ describe("PostgresStore", () => {
   it("migrates idempotently and concurrently, and refuses a newer schema", async () => {
     await Promise.all([store.migrate(), store.migrate(), store.migrate()]);
     await sql("INSERT INTO crukx_schema VALUES (99)");
-    await expect(store.migrate()).rejects.toThrow(/newer than this SDK/);
+    await expect(store.migrate()).rejects.toMatchObject({
+      code: "SCHEMA_TOO_NEW",
+      message: expect.stringMatching(/newer than this SDK/),
+    });
     await sql("DELETE FROM crukx_schema WHERE version = 99");
   });
 
