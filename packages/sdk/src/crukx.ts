@@ -98,6 +98,14 @@ export interface StepOptions {
    * 0 or undefined: no timeout.
    */
   timeoutMs?: number;
+  /**
+   * Names this step had before, newest first, the original name last. A step's name is part of
+   * its identity, so renaming it would make a resumed run execute it again (and repeat its
+   * side effect). With its old names listed, a run that recorded the step under one of them
+   * reuses that record (same rules as for the current name: input and version must match), and
+   * `s.idempotencyKey` stays derived from the original name, so providers see the same key.
+   */
+  previousNames?: string[];
 }
 
 export interface StepContext {
@@ -320,7 +328,28 @@ export class Crukx {
     const inputHash = sha256(inputJson);
     const inputBytes = byteLength(inputJson);
 
-    const prev = await this.#store.getStep(key, name);
+    const previousNames = options?.previousNames ?? [];
+    if (
+      !Array.isArray(previousNames) ||
+      previousNames.some(
+        (n) => typeof n !== "string" || n === "" || n === name,
+      ) ||
+      new Set(previousNames).size !== previousNames.length
+    )
+      throw new InvalidArgumentError(
+        `step "${name}": previousNames must be distinct non-empty strings other than its name`,
+      );
+    // The record of this step: under its name, or else under the newest old name that has one.
+    let prev = await this.#store.getStep(key, name);
+    let renamedFrom: string | undefined;
+    for (const old of prev ? [] : previousNames) {
+      const rec = await this.#store.getStep(key, old);
+      if (rec) {
+        prev = { ...rec, name };
+        renamedFrom = old;
+        break;
+      }
+    }
     // A fatally failed step (poison pill) is not re-executed with the same input and version:
     // the recorded error is re-thrown. Changing either (a fix) lets it execute again.
     if (
@@ -328,11 +357,21 @@ export class Crukx {
       prev.fatal &&
       prev.inputHash === inputHash
     ) {
-      throw FatalStepError.recorded(name, prev.error ?? "");
+      const recorded = FatalStepError.recorded(
+        renamedFrom ?? name,
+        prev.error ?? "",
+      );
+      throw renamedFrom === undefined
+        ? recorded
+        : new FatalStepError(name, recorded.reason);
     }
     if (prev && sideEffect !== "execute-again") {
       if (prev.status === "completed" && prev.inputHash === inputHash) {
-        return this.#reuse<T>(key, prev, key.runId);
+        if (renamedFrom !== undefined) {
+          verify(prev);
+          await this.#store.copyStep(key, owner, prev);
+        }
+        return this.#reuse<T>(key, prev, key.runId, renamedFrom);
       }
       if (
         prev.status === "running" &&
@@ -343,17 +382,31 @@ export class Crukx {
       }
     }
     if (!prev && forkKey && sideEffect === null) {
-      const src = await this.#store.getStep(forkKey, name);
-      if (
-        src?.status === "completed" &&
-        src.inputHash === inputHash &&
-        src.sideEffect === null
-      ) {
-        verify(src);
-        await this.#store.copyStep(key, owner, src);
-        return this.#reuse<T>(key, src, forkKey.runId);
+      for (const from of [name, ...previousNames]) {
+        const src = await this.#store.getStep(forkKey, from);
+        if (!src) continue;
+        if (
+          src.status === "completed" &&
+          src.inputHash === inputHash &&
+          src.sideEffect === null
+        ) {
+          const rec = { ...src, name };
+          verify(rec);
+          await this.#store.copyStep(key, owner, rec);
+          return this.#reuse<T>(
+            key,
+            rec,
+            forkKey.runId,
+            from === name ? undefined : from,
+          );
+        }
+        break;
       }
     }
+    // A keyed step is found by its key, and an "execute-again" one runs anyway: a rename
+    // changes nothing for them.
+    if (!prev && idemKey === undefined && sideEffect !== "execute-again")
+      await this.#warnUndeclaredRename(key, seen, name, inputHash);
 
     if (idemKey !== undefined) {
       const claim = await this.#store.claimIdempotencyKey?.(
@@ -415,7 +468,8 @@ export class Crukx {
                 key.workflow,
                 key.version,
                 key.runId,
-                name,
+                // The original name, so a renamed step keeps the key providers saw.
+                previousNames.at(-1) ?? name,
                 inputHash,
               ],
         ),
@@ -500,7 +554,40 @@ export class Crukx {
     return (JSON.parse(output) as { value: T }).value;
   }
 
-  async #reuse<T>(key: RunKey, rec: StepRecord, fromRunId: string): Promise<T> {
+  /**
+   * A step about to execute for the first time in a run that already has a completed step with
+   * the same input, not called in this execution, is probably that step renamed. Say so: a
+   * silent rename would repeat the work (and a side effect). Telemetry only, never an error.
+   */
+  async #warnUndeclaredRename(
+    key: RunKey,
+    seen: Set<string>,
+    name: string,
+    inputHash: string,
+  ) {
+    try {
+      const orphans = (await this.#store.listSteps(key)).filter(
+        (s) =>
+          s.status === "completed" &&
+          s.inputHash === inputHash &&
+          !seen.has(s.name),
+      );
+      if (orphans.length === 0) return;
+      const names = orphans.map((s) => JSON.stringify(s.name)).join(", ");
+      console.warn(
+        `[crukx] step "${name}" executes, but run "${key.runId}" has a completed step with the same input that this execution has not called: ${names}. If you renamed it, add previousNames: [${names}] to reuse its result.`,
+      );
+    } catch {
+      // A warning must never fail the step.
+    }
+  }
+
+  async #reuse<T>(
+    key: RunKey,
+    rec: StepRecord,
+    fromRunId: string,
+    renamedFrom?: string,
+  ): Promise<T> {
     const output = verify(rec);
     await this.#emit({
       ...key,
@@ -508,6 +595,7 @@ export class Crukx {
       type: "step.reused",
       step: rec.name,
       fromRunId,
+      ...(renamedFrom === undefined ? {} : { renamedFrom }),
       outputBytes: byteLength(output),
       avoided: { durationMs: rec.durationMs, usage: rec.usage },
     });
